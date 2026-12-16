@@ -118,10 +118,22 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
                            PROP_STATE_UNCHECKED,
                            NULL);
   ibus_prop_list_append(rime_engine->props, prop);
-  label = ibus_text_new_from_static_string("简/繁");
-  tips = ibus_text_new_from_static_string(_("Toggle Simplified/Traditional"));
+
+  prop = ibus_property_new("SepOptions",
+                           PROP_TYPE_SEPARATOR,
+                           NULL,
+                           NULL,
+                           NULL,
+                           FALSE,
+                           TRUE,
+                           PROP_STATE_UNCHECKED,
+                           NULL);
+  ibus_prop_list_append(rime_engine->props, prop);
+
+  label = ibus_text_new_from_static_string("繁体输出");
+  tips = ibus_text_new_from_static_string(_("Traditional Chinese output"));
   prop = ibus_property_new("ScriptConvert",
-                           PROP_TYPE_NORMAL,
+                           PROP_TYPE_TOGGLE,
                            label,
                            NULL,
                            tips,
@@ -130,6 +142,31 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
                            PROP_STATE_UNCHECKED,
                            NULL);
   ibus_prop_list_append(rime_engine->props, prop);
+
+  label = ibus_text_new_from_static_string("Emoji 联想");
+  tips = ibus_text_new_from_static_string(_("Emoji candidate filter"));
+  prop = ibus_property_new("EmojiFilter",
+                           PROP_TYPE_TOGGLE,
+                           label,
+                           NULL,
+                           tips,
+                           TRUE,
+                           TRUE,
+                           PROP_STATE_CHECKED,
+                           NULL);
+  ibus_prop_list_append(rime_engine->props, prop);
+
+  prop = ibus_property_new("SepActions",
+                           PROP_TYPE_SEPARATOR,
+                           NULL,
+                           NULL,
+                           NULL,
+                           FALSE,
+                           TRUE,
+                           PROP_STATE_UNCHECKED,
+                           NULL);
+  ibus_prop_list_append(rime_engine->props, prop);
+
   label = ibus_text_new_from_static_string("部署");
   tips = ibus_text_new_from_static_string(_("Deploy"));
   prop = ibus_property_new("deploy",
@@ -187,6 +224,30 @@ ibus_rime_engine_destroy (IBusRimeEngine *rime_engine)
 }
 
 static void
+ibus_rime_sync_toggle_property(IBusRimeEngine *rime_engine,
+                               guint prop_index,
+                               const char *option_name)
+{
+  if (!rime_engine->props || !rime_engine->session_id) return;
+  IBusProperty *prop = ibus_prop_list_get(rime_engine->props, prop_index);
+  if (!prop) return;
+  IBusPropState want = rime_api->get_option(rime_engine->session_id, option_name)
+                           ? PROP_STATE_CHECKED
+                           : PROP_STATE_UNCHECKED;
+  if (ibus_property_get_state(prop) != want) {
+    ibus_property_set_state(prop, want);
+    ibus_engine_update_property((IBusEngine *)rime_engine, prop);
+  }
+}
+
+static void
+ibus_rime_sync_toggle_properties(IBusRimeEngine *rime_engine)
+{
+  ibus_rime_sync_toggle_property(rime_engine, 2, "global_script_convert");
+  ibus_rime_sync_toggle_property(rime_engine, 3, "global_emoji");
+}
+
+static void
 ibus_rime_engine_focus_in (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
@@ -194,6 +255,7 @@ ibus_rime_engine_focus_in (IBusEngine *engine)
   if (!rime_engine->session_id) {
     ibus_rime_create_session(rime_engine);
   }
+  ibus_rime_sync_toggle_properties(rime_engine);
   ibus_rime_engine_update(rime_engine);
 }
 
@@ -298,6 +360,7 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
   else {
     ibus_rime_update_status(rime_engine, NULL);
   }
+  ibus_rime_sync_toggle_properties(rime_engine);
 
   // commit text
   RIME_STRUCT(RimeCommit, commit);
@@ -570,8 +633,17 @@ static void ibus_rime_engine_property_activate (IBusEngine *engine,
   }
   else if (!strcmp("ScriptConvert", prop_name)) {
     if (rime_engine->session_id) {
-      Bool next = !rime_api->get_option(rime_engine->session_id, "global_script_convert");
-      rime_api->set_option(rime_engine->session_id, "global_script_convert", next);
+      Bool want = (prop_state == PROP_STATE_CHECKED) ? True : False;
+      rime_api->set_option(rime_engine->session_id, "global_script_convert", want);
+      ibus_rime_sync_toggle_properties(rime_engine);
+      ibus_rime_engine_update(rime_engine);
+    }
+  }
+  else if (!strcmp("EmojiFilter", prop_name)) {
+    if (rime_engine->session_id) {
+      Bool want = (prop_state == PROP_STATE_CHECKED) ? True : False;
+      rime_api->set_option(rime_engine->session_id, "global_emoji", want);
+      ibus_rime_sync_toggle_properties(rime_engine);
       ibus_rime_engine_update(rime_engine);
     }
   }
