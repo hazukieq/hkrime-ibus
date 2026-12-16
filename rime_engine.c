@@ -9,6 +9,10 @@
 
 extern RimeApi *rime_api;
 
+#ifdef USE_HKRIME_ENGINE
+extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
+#endif
+
 typedef struct _IBusRimeEngine IBusRimeEngine;
 typedef struct _IBusRimeEngineClass IBusRimeEngineClass;
 
@@ -95,6 +99,9 @@ ibus_rime_create_session (IBusRimeEngine *rime_engine)
       g_ibus_rime_settings.preedit_style == PREEDIT_STYLE_COMPOSITION &&
       g_ibus_rime_settings.cursor_type == CURSOR_TYPE_INSERT;
   rime_api->set_option(rime_engine->session_id, "soft_cursor", !inline_caret);
+#ifdef USE_HKRIME_ENGINE
+  hkrime_apply_desktop_options(rime_api, rime_engine->session_id);
+#endif
 }
 
 static void

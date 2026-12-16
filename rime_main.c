@@ -2,6 +2,7 @@
 
 #include "rime_config.h"
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <signal.h>
 #include <glib.h>
@@ -12,6 +13,11 @@
 #include <rime_api.h>
 #include "rime_engine.h"
 #include "rime_settings.h"
+
+#ifdef USE_HKRIME_ENGINE
+extern void hkrime_register_modules(const char* user_data_dir);
+extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
+#endif
 
 // TODO:
 #define _(x) (x)
@@ -35,10 +41,27 @@ static void show_message(const char* summary, const char* details) {
   g_object_unref(notice);
 }
 
+#ifdef USE_HKRIME_ENGINE
+static gboolean apply_desktop_options_idle(gpointer data) {
+  RimeSessionId session_id = (RimeSessionId)(uintptr_t)data;
+  if (rime_api && session_id && rime_api->find_session(session_id)) {
+    hkrime_apply_desktop_options(rime_api, session_id);
+  }
+  return G_SOURCE_REMOVE;
+}
+#endif
+
 static void notification_handler(void* context_object,
                                  RimeSessionId session_id,
                                  const char* message_type,
                                  const char* message_value) {
+#ifdef USE_HKRIME_ENGINE
+  if (message_type && !strcmp(message_type, "schema") && session_id) {
+    // 避開 librime Service::Notify 非遞歸鎖，投遞到 GLib 主循環下一幀設置濾鏡選項
+    g_idle_add(apply_desktop_options_idle, (gpointer)(uintptr_t)session_id);
+    return;
+  }
+#endif
   if (!strcmp(message_type, "deploy")) {
     if (!strcmp(message_value, "start")) {
       show_message(_("Rime is under maintenance ..."), NULL);
@@ -74,6 +97,9 @@ void ibus_rime_start(gboolean full_check) {
   ibus_rime_traits.user_data_dir = user_data_dir;
 
   rime_api->initialize(&ibus_rime_traits);
+#ifdef USE_HKRIME_ENGINE
+  hkrime_register_modules(user_data_dir);
+#endif
   if (rime_api->start_maintenance((Bool)full_check)) {
     // update frontend config
     rime_api->deploy_config_file("ibus_rime.yaml", "config_version");
