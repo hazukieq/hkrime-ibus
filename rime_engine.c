@@ -167,6 +167,18 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
                            NULL);
   ibus_prop_list_append(rime_engine->props, prop);
 
+  label = ibus_text_new_from_static_string("首选项");
+  tips = ibus_text_new_from_static_string(_("Rime preferences"));
+  prop = ibus_property_new("Preferences",
+                           PROP_TYPE_NORMAL,
+                           label,
+                           NULL,
+                           tips,
+                           TRUE,
+                           TRUE,
+                           PROP_STATE_UNCHECKED,
+                           NULL);
+  ibus_prop_list_append(rime_engine->props, prop);
   label = ibus_text_new_from_static_string("部署");
   tips = ibus_text_new_from_static_string(_("Deploy"));
   prop = ibus_property_new("deploy",
@@ -621,7 +633,16 @@ static void ibus_rime_engine_property_activate (IBusEngine *engine,
   extern void ibus_rime_start(gboolean full_check);
   extern void ibus_rime_stop();
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
-  if (!strcmp("deploy", prop_name)) {
+  if (!strcmp("Preferences", prop_name)) {
+    gchar *argv[] = { IBUS_RIME_SETUP_PATH, NULL };
+    GError *err = NULL;
+    if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &err)) {
+      g_warning("failed to launch %s: %s", IBUS_RIME_SETUP_PATH,
+                err ? err->message : "unknown error");
+      if (err) g_error_free(err);
+    }
+  }
+  else if (!strcmp("deploy", prop_name)) {
     if (rime_engine->session_id) {
       rime_api->destroy_session(rime_engine->session_id);
       rime_engine->session_id = 0;

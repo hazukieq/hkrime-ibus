@@ -61,6 +61,7 @@ message(STATUS "RIME_DATA_DIR        : ${RIME_DATA_DIR}")
 add_definitions(-DKENLM_MAX_ORDER=6 -DRIME_DATA_DIR="${RIME_DATA_DIR}")
 
 set(ibus_rime_icons_dir "${CMAKE_INSTALL_FULL_DATADIR}/ibus-rime/icons")
+set(ibus_rime_setup_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-rime/ibus-setup-rime")
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/rime_config.h.in"
   "${CMAKE_CURRENT_BINARY_DIR}/rime_config.h"
