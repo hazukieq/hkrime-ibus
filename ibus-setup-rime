@@ -11,17 +11,92 @@ import yaml
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+
+EXT_UUID = "hkrime-theme@hazukieq"
+EXT_SCHEMA_ID = "org.gnome.shell.extensions.hkrime-theme"
 
 
 def user_rime_dir() -> Path:
     cfg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(cfg) if cfg else Path.home() / ".config"
-    return base / "ibus" / "rime"
+    return base / "ibus" / "hkrime"
 
 
 def custom_yaml_path() -> Path:
     return user_rime_dir() / "ibus_rime.custom.yaml"
+
+
+def default_custom_yaml_path() -> Path:
+    return user_rime_dir() / "default.custom.yaml"
+
+
+def load_page_size(default: int = 5) -> int:
+    for path in (default_custom_yaml_path(), user_rime_dir() / "build" / "default.yaml"):
+        if not path.is_file():
+            continue
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            if not isinstance(data, dict):
+                continue
+            patch = data.get("patch") if isinstance(data.get("patch"), dict) else data
+            if "menu/page_size" in patch:
+                return max(3, min(10, int(patch["menu/page_size"])))
+            menu = patch.get("menu")
+            if isinstance(menu, dict) and "page_size" in menu:
+                return max(3, min(10, int(menu["page_size"])))
+        except Exception:
+            pass
+    return default
+
+
+def save_page_size(page_size: int) -> None:
+    path = default_custom_yaml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc: dict = {}
+    if path.is_file():
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except Exception:
+            doc = {}
+    patch = doc.get("patch")
+    if not isinstance(patch, dict):
+        patch = {}
+        doc["patch"] = patch
+    patch["menu/page_size"] = max(3, min(10, int(page_size)))
+    tmp = path.with_suffix(".yaml.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(doc, f, allow_unicode=True, sort_keys=False)
+    tmp.replace(path)
+
+
+def _flatten_patch(raw: dict) -> dict:
+    """Flatten legacy nested dicts (e.g. style: {horizontal: false}) into Rime slash keys.
+    Explicit slash keys take precedence over nested dict entries.
+    """
+    flat: dict = {}
+    nested_items: list[tuple[str, dict]] = []
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            nested_items.append((str(k), v))
+        else:
+            flat[str(k)] = v
+
+    def walk(prefix: str, node: dict) -> None:
+        for k, v in node.items():
+            path = f"{prefix}/{k}"
+            if isinstance(v, dict):
+                walk(path, v)
+            elif path not in flat:
+                flat[path] = v
+
+    for k, v in nested_items:
+        walk(k, v)
+    return flat
 
 
 def load_patch() -> dict:
@@ -32,7 +107,7 @@ def load_patch() -> dict:
         with path.open("r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
         if isinstance(data, dict) and isinstance(data.get("patch"), dict):
-            return dict(data["patch"])
+            return _flatten_patch(data["patch"])
     except Exception as exc:
         print(f"ibus-setup-rime: failed reading {path}: {exc}", file=sys.stderr)
     return {}
@@ -74,6 +149,51 @@ def read_str(patch: dict, key: str, default: str) -> str:
     return str(cur) if cur is not None else default
 
 
+def open_theme_settings() -> Gio.Settings | None:
+    schema_dir = Path.home() / ".local" / "share" / "gnome-shell" / "extensions" / EXT_UUID / "schemas"
+    if not (schema_dir / "gschemas.compiled").is_file():
+        return None
+    try:
+        src = Gio.SettingsSchemaSource.new_from_directory(
+            str(schema_dir),
+            Gio.SettingsSchemaSource.get_default(),
+            False,
+        )
+        schema = src.lookup(EXT_SCHEMA_ID, True)
+        if schema is None:
+            return None
+        return Gio.Settings.new_full(schema, None, None)
+    except Exception as exc:
+        print(f"ibus-setup-rime: failed opening theme schema: {exc}", file=sys.stderr)
+        return None
+
+
+def disable_ibus_tweaker_ms_theme() -> None:
+    """Turn off ibus-tweaker's built-in MS theme so hkrime-theme CSS is not overridden."""
+    try:
+        subprocess.run(
+            ["dconf", "write", "/org/gnome/shell/extensions/ibus-tweaker/enable-ms-theme", "false"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def disable_ibus_tweaker_orientation_lock() -> None:
+    """Release ibus-tweaker's setOrientation lock so style/horizontal takes effect."""
+    try:
+        subprocess.run(
+            ["dconf", "write", "/org/gnome/shell/extensions/ibus-tweaker/enable-orientation", "false"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
 PREEDIT_STYLES = [
     ("composition", "拼音编码（composition）"),
     ("preview", "首选预览（preview）"),
@@ -84,26 +204,77 @@ CURSOR_TYPES = [
     ("select", "选择光标（select）"),
 ]
 
-COLOR_SCHEMES = [
-    ("", "跟随系统默认"),
-    ("aqua", "Aqua（水蓝）"),
-    ("azure", "Azure（天蓝）"),
-    ("ink", "Ink（墨黑）"),
-    ("luna", "Luna（明黄）"),
+COLOR_MODES = [
+    ("auto", "跟随系统浅/深色"),
+    ("light", "始终浅色"),
+    ("dark", "始终深色"),
 ]
+
+# Synced with Android hkrime ThemeTokens.kt: (id, name, subtitle, bar_hex, border_hex, accent_hex)
+HKRIME_THEMES = [
+    ("default",      "苹果浅色",   "iOS 极简冷灰与经典系统蓝（深色模式自动切苹果深色）", "#f2f3f7", "#d8dce3", "#007aff"),
+    ("dark",         "苹果深色",   "深炭灰底色配高对比深色蓝高亮",                     "#232328", "#34343b", "#0a84ff"),
+    ("classic",      "暖纸护眼",   "柔和米白纸感底色与松石绿高亮",                     "#f3efe6", "#d5cfc2", "#2e7d64"),
+    ("sakura",       "樱花浅粉",   "淡樱粉底色与绯红莓粉高亮",                         "#fdf5f7", "#f0cfd9", "#d85c84"),
+    ("matcha",       "抹茶青绿",   "清淡抹茶绿底色与森绿高亮",                         "#f2f7f2", "#cadbc9", "#3d8b55"),
+    ("classic_blue", "经典白蓝",   "Gboard 风格冷白底色与 Google 钴蓝高亮",            "#f7f9fc", "#dce3ee", "#1a73e8"),
+    ("github",       "GitHub",     "Primer 纯白卡片与标志性 GitHub 绿高亮",            "#ffffff", "#d0d7de", "#1f883d"),
+    ("md3",          "MD3 主题色", "Material Design 3 柔和蓝灰与钢蓝高亮",             "#f4f6fb", "#d5dce8", "#3b608f"),
+    ("system",       "跟随系统",   "交还给当前 GNOME Shell 主题控制候选框样式",        "#e5e5e5", "#cccccc", "#3584e4"),
+]
+
+
+def make_swatch(bar_hex: str, border_hex: str, accent_hex: str) -> Gtk.Widget:
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    box.set_valign(Gtk.Align.CENTER)
+    box.set_size_request(44, 24)
+    css_id = f"sw-{bar_hex[1:]}-{accent_hex[1:]}"
+    box.add_css_class(css_id)
+
+    pill = Gtk.Box()
+    pill.set_size_request(20, 24)
+    pill.add_css_class(f"{css_id}-accent")
+    box.append(pill)
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(
+        f"""
+        .{css_id} {{
+            background-color: {bar_hex};
+            border: 1px solid {border_hex};
+            border-radius: 6px;
+        }}
+        .{css_id}-accent {{
+            background-color: {accent_hex};
+            border-radius: 5px 0 0 5px;
+        }}
+        """.encode("utf-8")
+    )
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(),
+        provider,
+        Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+    return box
 
 
 class RimePreferencesWindow(Adw.PreferencesWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app)
         self.set_title("Rime 输入法首选项")
-        self.set_default_size(560, 620)
+        self.set_default_size(580, 680)
         self.set_search_enabled(False)
 
         self._patch = load_patch()
+        self._page_size = load_page_size(5)
+        self._page_size_dirty = False
         self._dirty = False
+        self._theme_settings = open_theme_settings()
 
-        # --- Page 1: 外观与滤镜 ---
+        self._build_general_page()
+        self._build_theme_page()
+
+    def _build_general_page(self) -> None:
         main_page = Adw.PreferencesPage()
         main_page.set_title("常规")
         main_page.set_icon_name("preferences-desktop-keyboard-symbolic")
@@ -115,82 +286,28 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         filter_group.set_description("修改后点击底部「应用并重启 IBus」生效")
         main_page.add(filter_group)
 
-        self.sw_traditional = self._add_switch(
-            filter_group,
-            "繁体输出",
-            "通过 OpenCC 将输出转换为繁体中文",
-            "hkrime/traditional",
-            False,
-        )
-        self.sw_emoji = self._add_switch(
-            filter_group,
-            "Emoji 联想",
-            "在候选中附带匹配的彩色 Emoji 表情",
-            "hkrime/emoji",
-            True,
-        )
-        self.sw_ywz = self._add_switch(
-            filter_group,
-            "颜文字联想",
-            "在候选中附带匹配的颜文字",
-            "hkrime/ywz",
-            True,
-        )
-        self.sw_custom_phrase = self._add_switch(
-            filter_group,
-            "自定义短语",
-            "启用 custom_phrase.txt 固定短语直出",
-            "hkrime/custom_phrase",
-            True,
-        )
-        self.sw_grammar = self._add_switch(
-            filter_group,
-            "KenLM 语法模型",
-            "使用 .klm 语法模型优化整句解码排序",
-            "hkrime/grammar",
-            True,
-        )
+        self._add_switch(filter_group, "繁体输出", "通过 OpenCC 将输出转换为繁体中文", "hkrime/traditional", False)
+        self._add_switch(filter_group, "Emoji 联想", "在候选中附带匹配的彩色 Emoji 表情", "hkrime/emoji", True)
+        self._add_switch(filter_group, "颜文字联想", "在候选中附带匹配的颜文字", "hkrime/ywz", True)
+        self._add_switch(filter_group, "自定义短语", "启用 custom_phrase.txt 固定短语直出", "hkrime/custom_phrase", True)
+        self._add_switch(filter_group, "KenLM 语法模型", "使用 .klm 语法模型优化整句解码排序", "hkrime/grammar", True)
 
-        # Group 2: 候选栏与外观
+        # Group 2: 候选栏排版
         style_group = Adw.PreferencesGroup()
-        style_group.set_title("候选栏与外观")
+        style_group.set_title("候选栏与输入")
         main_page.add(style_group)
 
-        self.sw_horizontal = self._add_switch(
-            style_group,
-            "候选栏横排显示",
-            "开启为横向排列，关闭为纵向排列",
-            "style/horizontal",
-            False,
-        )
-        self.sw_inline = self._add_switch(
-            style_group,
-            "行内嵌入编码",
-            "在输入框光标处直接预览当前编码或候选",
-            "style/inline_preedit",
-            True,
-        )
-        self.cb_preedit = self._add_combo(
-            style_group,
-            "行内嵌入样式",
-            "style/preedit_style",
-            PREEDIT_STYLES,
-            "composition",
-        )
-        self.cb_cursor = self._add_combo(
-            style_group,
-            "编辑光标样式",
-            "style/cursor_type",
-            CURSOR_TYPES,
-            "insert",
-        )
-        self.cb_color = self._add_combo(
-            style_group,
-            "高亮配色方案",
-            "style/color_scheme",
-            COLOR_SCHEMES,
-            "",
-        )
+        page_row = Adw.SpinRow.new_with_range(3, 10, 1)
+        page_row.set_title("每页候选词数量")
+        page_row.set_subtitle("设置候选栏单页显示的候选词个数（3–10）")
+        page_row.set_value(self._page_size)
+        page_row.connect("notify::value", self._on_page_size_changed)
+        style_group.add(page_row)
+
+        self._add_switch(style_group, "候选栏横排显示", "开启为横向排列，关闭为纵向排列", "style/horizontal", False)
+        self._add_switch(style_group, "行内嵌入编码", "在输入框光标处直接预览当前编码或候选", "style/inline_preedit", True)
+        self._add_combo(style_group, "行内嵌入样式", "style/preedit_style", PREEDIT_STYLES, "composition")
+        self._add_combo(style_group, "编辑光标样式", "style/cursor_type", CURSOR_TYPES, "insert")
 
         # Group 3: 模型状态与维护操作
         info_group = Adw.PreferencesGroup()
@@ -225,7 +342,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
 
         apply_row = Adw.ActionRow()
         apply_row.set_title("保存并应用")
-        apply_row.set_subtitle("写入 ibus_rime.custom.yaml 并重启 IBus 使配置生效")
+        apply_row.set_subtitle("写入 ibus_rime.custom.yaml 并重启 IBus 使引擎配置生效")
         apply_btn = Gtk.Button(label="应用并重启 IBus")
         apply_btn.add_css_class("suggested-action")
         apply_btn.set_valign(Gtk.Align.CENTER)
@@ -233,6 +350,96 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         apply_row.add_suffix(apply_btn)
         apply_row.set_activatable_widget(apply_btn)
         info_group.add(apply_row)
+
+    def _build_theme_page(self) -> None:
+        theme_page = Adw.PreferencesPage()
+        theme_page.set_title("主题")
+        theme_page.set_icon_name("preferences-desktop-appearance-symbolic")
+        self.add(theme_page)
+
+        mode_group = Adw.PreferencesGroup()
+        mode_group.set_title("外观策略")
+        if self._theme_settings is not None:
+            mode_group.set_description("移植自 Android hkrime ThemeTokens，点击主题即刻实时生效")
+        else:
+            mode_group.set_description("未检测到 hkrime-theme@hazukieq GNOME 扩展，仅同步行内预编辑高亮色")
+        theme_page.add(mode_group)
+
+        cur_mode = self._theme_settings.get_string("color-mode") if self._theme_settings else "auto"
+        mode_row = Adw.ComboRow()
+        mode_row.set_title("浅/深色模式")
+        mode_row.set_subtitle("深色模式下自动按 HSL 算法派生对应色温的暗夜色板")
+        mode_row.set_model(Gtk.StringList.new([label for _, label in COLOR_MODES]))
+        mode_idx = next((i for i, (k, _) in enumerate(COLOR_MODES) if k == cur_mode), 0)
+        mode_row.set_selected(mode_idx)
+        mode_row.set_sensitive(self._theme_settings is not None)
+        mode_row.connect("notify::selected", self._on_color_mode_changed)
+        mode_group.add(mode_row)
+
+        palette_group = Adw.PreferencesGroup()
+        palette_group.set_title("候选框与高亮主题")
+        theme_page.add(palette_group)
+
+        cur_theme = (
+            self._theme_settings.get_string("theme-id")
+            if self._theme_settings
+            else read_str(self._patch, "style/color_scheme", "default")
+        )
+        if not cur_theme:
+            cur_theme = "system"
+
+        first_radio: Gtk.CheckButton | None = None
+        for theme_id, name, subtitle, bar_hex, border_hex, accent_hex in HKRIME_THEMES:
+            row = Adw.ActionRow()
+            row.set_title(name)
+            row.set_subtitle(subtitle)
+            row.add_prefix(make_swatch(bar_hex, border_hex, accent_hex))
+
+            radio = Gtk.CheckButton()
+            radio.set_valign(Gtk.Align.CENTER)
+            if first_radio is None:
+                first_radio = radio
+            else:
+                radio.set_group(first_radio)
+            if theme_id == cur_theme:
+                radio.set_active(True)
+            radio.connect("toggled", self._on_theme_toggled, theme_id, name)
+
+            row.add_suffix(radio)
+            row.set_activatable_widget(radio)
+            palette_group.add(row)
+
+    def _on_color_mode_changed(self, row: Adw.ComboRow, _p) -> None:
+        if self._theme_settings is None:
+            return
+        idx = row.get_selected()
+        if 0 <= idx < len(COLOR_MODES):
+            mode_id, mode_label = COLOR_MODES[idx]
+            self._theme_settings.set_string("color-mode", mode_id)
+            self.add_toast(Adw.Toast.new(f"已切换外观模式：{mode_label}"))
+
+    def _on_theme_toggled(self, radio: Gtk.CheckButton, theme_id: str, name: str) -> None:
+        if not radio.get_active():
+            return
+        if self._theme_settings is not None:
+            if theme_id != "system":
+                disable_ibus_tweaker_ms_theme()
+            self._theme_settings.set_string("theme-id", theme_id)
+
+        if theme_id == "system":
+            self._patch.pop("style/color_scheme", None)
+        else:
+            self._patch["style/color_scheme"] = theme_id
+        try:
+            save_patch(self._patch)
+        except Exception as exc:
+            self.add_toast(Adw.Toast.new(f"写入配置失败：{exc}"))
+            return
+
+        if self._theme_settings is not None:
+            self.add_toast(Adw.Toast.new(f"已实时切换候选框主题：{name}"))
+        else:
+            self.add_toast(Adw.Toast.new(f"已保存行内高亮配色：{name}"))
 
     def _add_switch(
         self,
@@ -263,11 +470,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         model = Gtk.StringList.new([label for _, label in options])
         row.set_model(model)
         cur = read_str(self._patch, key, default)
-        selected_idx = 0
-        for idx, (val, _) in enumerate(options):
-            if val == cur:
-                selected_idx = idx
-                break
+        selected_idx = next((i for i, (v, _) in enumerate(options) if v == cur), 0)
         row.set_selected(selected_idx)
 
         def on_changed(r: Adw.ComboRow, _p) -> None:
@@ -288,6 +491,11 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         self._patch[key] = value
         self._dirty = True
 
+    def _on_page_size_changed(self, row: Adw.SpinRow, _p) -> None:
+        self._page_size = int(row.get_value())
+        self._page_size_dirty = True
+        self._dirty = True
+
     def _on_open_dir(self, _btn: Gtk.Button) -> None:
         rime_dir = user_rime_dir()
         rime_dir.mkdir(parents=True, exist_ok=True)
@@ -296,7 +504,11 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
     def _on_apply(self, _btn: Gtk.Button) -> None:
         try:
             save_patch(self._patch)
+            if self._page_size_dirty:
+                save_page_size(self._page_size)
+                self._page_size_dirty = False
             self._dirty = False
+            disable_ibus_tweaker_orientation_lock()
             subprocess.Popen(["ibus", "restart"])
             self.add_toast(Adw.Toast.new("已保存配置并重启 IBus"))
         except Exception as exc:
@@ -311,6 +523,7 @@ class RimeSetupApp(Adw.Application):
         )
 
     def do_activate(self) -> None:
+        Gtk.Window.set_default_icon_name("hkrime")
         win = self.get_active_window()
         if win is None:
             win = RimePreferencesWindow(self)

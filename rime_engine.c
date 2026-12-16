@@ -24,6 +24,9 @@ struct _IBusRimeEngine {
   RimeStatus status;
   IBusLookupTable* table;
   IBusPropList* props;
+  gboolean ui_visible;
+  gboolean preedit_visible;
+  gboolean aux_visible;
 };
 
 struct _IBusRimeEngineClass {
@@ -97,6 +100,9 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
   RIME_STRUCT_INIT(RimeStatus, rime_engine->status);
   RIME_STRUCT_CLEAR(rime_engine->status);
 
+  rime_engine->ui_visible = FALSE;
+  rime_engine->preedit_visible = FALSE;
+  rime_engine->aux_visible = FALSE;
   rime_engine->table = ibus_lookup_table_new(9, 0, TRUE, FALSE);
   g_object_ref_sink(rime_engine->table);
 
@@ -264,7 +270,7 @@ ibus_rime_engine_focus_in (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
   ibus_engine_register_properties(engine, rime_engine->props);
-  if (!rime_engine->session_id) {
+  if (!rime_engine->session_id || !rime_api->find_session(rime_engine->session_id)) {
     ibus_rime_create_session(rime_engine);
   }
   ibus_rime_sync_toggle_properties(rime_engine);
@@ -274,7 +280,20 @@ ibus_rime_engine_focus_in (IBusEngine *engine)
 static void
 ibus_rime_engine_focus_out (IBusEngine *engine)
 {
+  IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
   hkrime_on_editor_boundary();
+  if (rime_engine->ui_visible) {
+    if (rime_engine->preedit_visible) {
+      ibus_engine_hide_preedit_text(engine);
+      rime_engine->preedit_visible = FALSE;
+    }
+    if (rime_engine->aux_visible) {
+      ibus_engine_hide_auxiliary_text(engine);
+      rime_engine->aux_visible = FALSE;
+    }
+    ibus_engine_hide_lookup_table(engine);
+    rime_engine->ui_visible = FALSE;
+  }
 }
 
 static void
@@ -288,6 +307,7 @@ ibus_rime_engine_reset (IBusEngine *engine)
     // Clear uncommited contents of the pre-edit buffer.
     ibus_engine_update_preedit_text_with_mode(
         engine, ibus_text_new_from_static_string(""), 0, FALSE, IBUS_ENGINE_PREEDIT_CLEAR);
+    rime_engine->ui_visible = TRUE;
     ibus_rime_engine_update(rime_engine);
   }
 }
@@ -302,6 +322,7 @@ ibus_rime_engine_disable (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
   hkrime_on_editor_boundary();
+  rime_engine->ui_visible = FALSE;
   if (rime_engine->session_id) {
     rime_api->destroy_session(rime_engine->session_id);
     rime_engine->session_id = 0;
@@ -390,12 +411,22 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
   RIME_STRUCT(RimeContext, context);
   if (!rime_api->get_context(rime_engine->session_id, &context) ||
       context.composition.length == 0) {
-    ibus_engine_hide_preedit_text((IBusEngine *)rime_engine);
-    ibus_engine_hide_auxiliary_text((IBusEngine *)rime_engine);
-    ibus_engine_hide_lookup_table((IBusEngine *)rime_engine);
+    if (rime_engine->ui_visible) {
+      if (rime_engine->preedit_visible) {
+        ibus_engine_hide_preedit_text((IBusEngine *)rime_engine);
+        rime_engine->preedit_visible = FALSE;
+      }
+      if (rime_engine->aux_visible) {
+        ibus_engine_hide_auxiliary_text((IBusEngine *)rime_engine);
+        rime_engine->aux_visible = FALSE;
+      }
+      ibus_engine_hide_lookup_table((IBusEngine *)rime_engine);
+      rime_engine->ui_visible = FALSE;
+    }
     rime_api->free_context(&context);
     return;
   }
+  rime_engine->ui_visible = TRUE;
 
   IBusText* inline_text = NULL;
   IBusText* auxiliary_text = NULL;
@@ -501,14 +532,18 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
   if (inline_text) {
     ibus_engine_update_preedit_text(
         (IBusEngine *)rime_engine, inline_text, inline_cursor_pos, TRUE);
-  } else {
+    rime_engine->preedit_visible = TRUE;
+  } else if (rime_engine->preedit_visible) {
     ibus_engine_hide_preedit_text((IBusEngine *)rime_engine);
+    rime_engine->preedit_visible = FALSE;
   }
   if (auxiliary_text) {
     ibus_engine_update_auxiliary_text(
         (IBusEngine *)rime_engine, auxiliary_text, TRUE);
-  } else {
+    rime_engine->aux_visible = TRUE;
+  } else if (rime_engine->aux_visible) {
     ibus_engine_hide_auxiliary_text((IBusEngine *)rime_engine);
+    rime_engine->aux_visible = FALSE;
   }
 
   ibus_lookup_table_clear(rime_engine->table);
@@ -620,9 +655,17 @@ ibus_rime_engine_process_key_event (IBusEngine *engine,
     rime_api->set_option(rime_engine->session_id, "_horizontal", horizontal);
   }
 
+  gint64 t0 = g_get_monotonic_time();
   gboolean result =
       rime_api->process_key(rime_engine->session_id, keyval, modifiers);
-  ibus_rime_engine_update(rime_engine);
+  if (result || !(modifiers & IBUS_RELEASE_MASK)) {
+    ibus_rime_engine_update(rime_engine);
+  }
+  gint64 elapsed_ms = (g_get_monotonic_time() - t0) / 1000;
+  if (elapsed_ms >= 40) {
+    g_warning("slow key event: keyval=0x%x mods=0x%x handled=%d took=%lldms",
+              keyval, modifiers, (int)result, (long long)elapsed_ms);
+  }
   return result;
 }
 

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.hkrime-theme" path="/org/gnome/shell/extensions/hkrime-theme/">
+    <key name="theme-id" type="s">
+      <default>'default'</default>
+      <summary>hkrime ThemeTokens scheme ID</summary>
+      <description>One of: system, default, dark, classic, sakura, matcha, classic_blue, github, md3.</description>
+    </key>
+    <key name="color-mode" type="s">
+      <default>'auto'</default>
+      <summary>Color mode</summary>
+      <description>One of: auto (follow GNOME color-scheme), light, dark.</description>
+    </key>
+  </schema>
+</schemalist>

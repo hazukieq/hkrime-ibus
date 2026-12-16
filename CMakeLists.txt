@@ -106,4 +106,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/rime.xml" DESTINATION "${CMAKE_INSTAL
 install(TARGETS ibus-engine-rime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-rime")
 install(PROGRAMS ibus-setup-rime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-rime")
 install(DIRECTORY icons DESTINATION "${CMAKE_INSTALL_DATADIR}/ibus-rime" FILES_MATCHING PATTERN "*.png")
+install(FILES icons/hkrime.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
+install(FILES icons/hkrime.png DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps")
+install(FILES im.rime.IBusRimeSetup.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 install(FILES ibus_rime.yaml DESTINATION "${RIME_DATA_DIR}")

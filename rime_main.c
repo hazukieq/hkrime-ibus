@@ -26,7 +26,7 @@ extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id)
 RimeApi *rime_api = NULL;
 
 static gchar* build_ibus_rime_user_data_dir(void) {
-  return g_build_filename(g_get_user_config_dir(), "ibus", "rime", NULL);
+  return g_build_filename(g_get_user_config_dir(), "ibus", "hkrime", NULL);
 }
 
 static void show_message(const char* summary, const char* details) {
@@ -87,9 +87,11 @@ void ibus_rime_start(gboolean full_check) {
 
   rime_api->initialize(&ibus_rime_traits);
   hkrime_register_modules(user_data_dir);
-  if (rime_api->start_maintenance((Bool)full_check)) {
-    rime_api->deploy_config_file("ibus_rime.yaml", "config_version");
-  }
+  rime_api->start_maintenance((Bool)full_check);
+  /* Always check ibus_rime.yaml + ibus_rime.custom.yaml timestamps so
+   * preferences edited via ibus-setup-rime take effect immediately on restart
+   * without requiring a full schema deployment. */
+  rime_api->deploy_config_file("ibus_rime.yaml", "config_version");
   g_free(user_data_dir);
 }
 

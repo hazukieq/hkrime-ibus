@@ -6,10 +6,20 @@
 extern RimeApi *rime_api;
 
 static struct ColorSchemeDefinition preset_color_schemes[] = {
-  { "aqua", 0xffffff, 0x0a3dfa },
-  { "azure", 0xffffff, 0x0a3dea },
-  { "ink", 0xffffff, 0x000000 },
-  { "luna", 0x000000, 0xffff7f },
+  /* hkrime ThemeTokens built-in schemes (synced with Android ThemeTokens.kt) */
+  { "default",      0xffffff, 0x007aff }, /* 苹果浅色 */
+  { "dark",         0xffffff, 0x0a84ff }, /* 苹果深色 */
+  { "classic",      0xffffff, 0x2e7d64 }, /* 暖纸护眼 */
+  { "sakura",       0xffffff, 0xd85c84 }, /* 樱花浅粉 */
+  { "matcha",       0xffffff, 0x3d8b55 }, /* 抹茶青绿 */
+  { "classic_blue", 0xffffff, 0x1a73e8 }, /* 经典白蓝 */
+  { "github",       0xffffff, 0x1f883d }, /* GitHub */
+  { "md3",          0xffffff, 0x3b608f }, /* MD3 主题色 */
+  /* Legacy ibus-rime presets */
+  { "aqua",         0xffffff, 0x0a3dfa },
+  { "azure",        0xffffff, 0x0a3dea },
+  { "ink",          0xffffff, 0x000000 },
+  { "luna",         0x000000, 0xffff7f },
   { NULL, 0, 0 }
 };
 
