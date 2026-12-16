@@ -1,9 +1,14 @@
 #!/usr/bin/python3
-"""Native GNOME (GTK4 + Libadwaita) preferences dialog for hkrime ibus-rime."""
+"""Native GNOME (GTK4 + Libadwaita) preferences & onboarding dialog for hkrime-ibus."""
 
+import hashlib
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
+import threading
+import urllib.request
 from pathlib import Path
 
 import gi
@@ -16,6 +21,33 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 EXT_UUID = "hkrime-theme@hazukieq"
 EXT_SCHEMA_ID = "org.gnome.shell.extensions.hkrime-theme"
+
+RELEASE_TAG = "v1.6.1-hkrime2"
+RELEASE_BASE_URL = f"https://github.com/hazukieq/hkrime-ibus/releases/download/{RELEASE_TAG}"
+
+BUILTIN_SCHEMA_BUNDLE_NAME = "hkrime-builtin-schemas.tar.xz"
+BUILTIN_SCHEMA_PATHS = [
+    Path("/usr/share/hkrime-ibus") / BUILTIN_SCHEMA_BUNDLE_NAME,
+    Path(__file__).resolve().parent / "dist" / BUILTIN_SCHEMA_BUNDLE_NAME,
+]
+
+# Public KenLM models only (zero personal data / no private neural weights)
+PUBLIC_MODELS = [
+    {
+        "filename": "hakka.klm",
+        "title": "高峰客语语法模型（hakka.klm）",
+        "subtitle": "公开版客语 KenLM 整句模型 · 约 1.2 MB",
+        "url": f"{RELEASE_BASE_URL}/hakka.klm",
+        "sha256": "d68d88f5ef47d7b680efdb3dc445bd359e6479aa9610433a45a42cf5e5d2dc5a",
+    },
+    {
+        "filename": "zh-hans.klm",
+        "title": "通用中文语法模型（zh-hans.klm）",
+        "subtitle": "公开版简体中文 KenLM 整句模型 · 约 14.0 MB",
+        "url": f"{RELEASE_BASE_URL}/zh-hans.klm",
+        "sha256": "d5705a8f8efa41733f75ec4a61ee76331ca634150ff01ff5c3c5892a2b84ffbf",
+    },
+]
 
 
 def user_rime_dir() -> Path:
@@ -30,6 +62,13 @@ def custom_yaml_path() -> Path:
 
 def default_custom_yaml_path() -> Path:
     return user_rime_dir() / "default.custom.yaml"
+
+
+def find_builtin_schema_bundle() -> Path | None:
+    for p in BUILTIN_SCHEMA_PATHS:
+        if p.is_file():
+            return p
+    return None
 
 
 def load_page_size(default: int = 5) -> int:
@@ -75,9 +114,7 @@ def save_page_size(page_size: int) -> None:
 
 
 def _flatten_patch(raw: dict) -> dict:
-    """Flatten legacy nested dicts (e.g. style: {horizontal: false}) into Rime slash keys.
-    Explicit slash keys take precedence over nested dict entries.
-    """
+    """Flatten legacy nested dicts (e.g. style: {horizontal: false}) into Rime slash keys."""
     flat: dict = {}
     nested_items: list[tuple[str, dict]] = []
     for k, v in raw.items():
@@ -198,6 +235,89 @@ def disable_ibus_tweaker_orientation_lock() -> None:
         pass
 
 
+def extract_schema_bundle(tar_path: Path, target_dir: Path) -> None:
+    """Safely extract built-in hakka & rime_ice schemas without clobbering user data."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    preserve_if_exists = {
+        "dicts/custom_phrase.txt",
+        "default.custom.yaml",
+        "ibus_rime.custom.yaml",
+    }
+    resolved_target = target_dir.resolve()
+    with tarfile.open(tar_path, "r:xz") as tf:
+        for member in tf.getmembers():
+            rel = member.name.lstrip("./")
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                continue
+            dest = (target_dir / rel).resolve()
+            if resolved_target != dest and resolved_target not in dest.parents:
+                continue
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                continue
+            if rel in preserve_if_exists and dest.exists():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src_f = tf.extractfile(member)
+            if src_f is None:
+                continue
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            with src_f, tmp.open("wb") as out_f:
+                shutil.copyfileobj(src_f, out_f)
+            tmp.replace(dest)
+
+
+def download_file_verified(
+    url: str,
+    dest: Path,
+    expected_sha256: str | None,
+    progress_cb,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "hkrime-ibus-setup/1.6"})
+    hasher = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            with tmp.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    hasher.update(chunk)
+                    done += len(chunk)
+                    progress_cb(done, total)
+        if expected_sha256:
+            got = hasher.hexdigest()
+            if got.lower() != expected_sha256.lower():
+                raise ValueError(f"SHA-256 校验失败（期望 {expected_sha256[:12]}…，实际 {got[:12]}…）")
+        tmp.replace(dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def get_gnome_extension_state() -> str:
+    try:
+        out = subprocess.check_output(
+            ["gnome-extensions", "info", EXT_UUID],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            if "ACTIVE" in line or "ENABLED" in line:
+                return "active"
+        return "installed"
+    except Exception:
+        return "missing"
+
+
 PREEDIT_STYLES = [
     ("composition", "拼音编码（composition）"),
     ("preview", "首选预览（preview）"),
@@ -265,20 +385,314 @@ def make_swatch(bar_hex: str, border_hex: str, accent_hex: str) -> Gtk.Widget:
 class RimePreferencesWindow(Adw.PreferencesWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app)
-        self.set_title("Rime 输入法首选项")
-        self.set_default_size(580, 680)
+        self.set_title("hkrime 输入法首选项")
+        self.set_default_size(600, 700)
         self.set_search_enabled(False)
 
         self._patch = load_patch()
         self._page_size = load_page_size(5)
         self._page_size_dirty = False
         self._dirty = False
+        self._busy = False
         self._theme_settings = open_theme_settings()
 
-        self._build_general_page()
-        self._build_theme_page()
+        self._schema_row: Adw.ActionRow | None = None
+        self._model_row: Adw.ActionRow | None = None
+        self._model_widgets: dict[str, tuple[Adw.ActionRow, Gtk.Button]] = {}
 
-    def _build_general_page(self) -> None:
+        self._onboarding_page = self._build_onboarding_page()
+        self._general_page = self._build_general_page()
+        self._theme_page = self._build_theme_page()
+
+        # Auto-focus onboarding page on first run when schemas or models are not ready yet
+        if self._needs_onboarding():
+            self.set_visible_page(self._onboarding_page)
+        else:
+            self.set_visible_page(self._general_page)
+
+    def _needs_onboarding(self) -> bool:
+        rime_dir = user_rime_dir()
+        has_hakka = (rime_dir / "schemas" / "hakka.schema.yaml").is_file()
+        has_ice = (rime_dir / "schemas" / "rime_ice.schema.yaml").is_file()
+        has_models = all((rime_dir / "models" / m["filename"]).is_file() for m in PUBLIC_MODELS)
+        return not (has_hakka and has_ice and has_models)
+
+    # ------------------------------------------------------------------
+    # Page 1: 引导与资源（内置方案部署 + 公开模型下载）
+    # ------------------------------------------------------------------
+    def _build_onboarding_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage()
+        page.set_title("引导")
+        page.set_icon_name("start-here-symbolic")
+        self.add(page)
+
+        # Compact welcome header
+        welcome_group = Adw.PreferencesGroup()
+        header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+        header_box.set_margin_top(4)
+        header_box.set_margin_bottom(4)
+
+        icon = Gtk.Image.new_from_icon_name("hkrime")
+        icon.set_pixel_size(56)
+        header_box.append(icon)
+
+        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        text_box.set_valign(Gtk.Align.CENTER)
+        title_lbl = Gtk.Label(label="欢迎使用 hkrime 桌面端")
+        title_lbl.set_xalign(0)
+        title_lbl.add_css_class("title-2")
+        sub_lbl = Gtk.Label(label="内置高峰客语与雾凇拼音方案，按需下载公开版 KenLM 语法模型即可开箱使用。")
+        sub_lbl.set_xalign(0)
+        sub_lbl.set_wrap(True)
+        sub_lbl.add_css_class("dim-label")
+        text_box.append(title_lbl)
+        text_box.append(sub_lbl)
+        header_box.append(text_box)
+
+        welcome_group.add(header_box)
+        page.add(welcome_group)
+
+        # Progress bar (hidden when idle)
+        self._progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._progress_box.set_margin_top(2)
+        self._progress_box.set_margin_bottom(8)
+        self._progress_box.set_visible(False)
+
+        self._progress_label = Gtk.Label(label="")
+        self._progress_label.set_xalign(0)
+        self._progress_label.add_css_class("caption")
+        self._progress_label.add_css_class("dim-label")
+        self._progress_bar = Gtk.ProgressBar()
+        self._progress_box.append(self._progress_label)
+        self._progress_box.append(self._progress_bar)
+        welcome_group.add(self._progress_box)
+
+        # Group 1: Built-in schemas (hakka + rime_ice)
+        schema_group = Adw.PreferencesGroup()
+        schema_group.set_title("1. 默认方案包（内置打包）")
+        schema_group.set_description("包含「高峰客语 (hakka)」与「雾凇拼音 (rime_ice)」方案、词典及 OpenCC 滤镜，部署时保留已有用户词库。")
+        page.add(schema_group)
+
+        self._ob_schema_row = Adw.ActionRow()
+        self._ob_schema_row.set_title("高峰客语 & 雾凇拼音")
+        self._ob_schema_btn = Gtk.Button(label="部署内置方案")
+        self._ob_schema_btn.add_css_class("suggested-action")
+        self._ob_schema_btn.set_valign(Gtk.Align.CENTER)
+        self._ob_schema_btn.connect("clicked", self._on_deploy_builtin_schemas)
+        self._ob_schema_row.add_suffix(self._ob_schema_btn)
+        schema_group.add(self._ob_schema_row)
+
+        # Group 2: Public KenLM models
+        model_group = Adw.PreferencesGroup()
+        model_group.set_title("2. 公开语法模型（KenLM）")
+        model_group.set_description("仅下载开源公开模型（SHA-256 校验），不含任何个人语料或私密权重。")
+        page.add(model_group)
+
+        for m in PUBLIC_MODELS:
+            row = Adw.ActionRow()
+            row.set_title(m["title"])
+            btn = Gtk.Button(label="下载")
+            btn.set_valign(Gtk.Align.CENTER)
+            btn.connect("clicked", self._on_download_single_model, m)
+            row.add_suffix(btn)
+            model_group.add(row)
+            self._model_widgets[m["filename"]] = (row, btn)
+
+        all_models_row = Adw.ActionRow()
+        all_models_row.set_title("一键下载全部公开模型")
+        all_models_row.set_subtitle("自动补齐缺失的公开 KenLM 模型并重启 IBus 生效")
+        self._ob_all_models_btn = Gtk.Button(label="全部下载")
+        self._ob_all_models_btn.add_css_class("suggested-action")
+        self._ob_all_models_btn.set_valign(Gtk.Align.CENTER)
+        self._ob_all_models_btn.connect("clicked", self._on_download_all_models)
+        all_models_row.add_suffix(self._ob_all_models_btn)
+        model_group.add(all_models_row)
+
+        # Group 3: GNOME Shell theme extension
+        ext_group = Adw.PreferencesGroup()
+        ext_group.set_title("3. GNOME 候选框美化扩展")
+        page.add(ext_group)
+
+        self._ob_ext_row = Adw.ActionRow()
+        self._ob_ext_row.set_title("hkrime-theme@hazukieq")
+        self._ob_ext_btn = Gtk.Button(label="启用扩展")
+        self._ob_ext_btn.set_valign(Gtk.Align.CENTER)
+        self._ob_ext_btn.connect("clicked", self._on_enable_extension)
+        self._ob_ext_row.add_suffix(self._ob_ext_btn)
+        ext_group.add(self._ob_ext_row)
+
+        self._refresh_onboarding_status()
+        return page
+
+    def _set_onboarding_busy(self, busy: bool, text: str = "", fraction: float | None = None) -> None:
+        self._busy = busy
+        self._ob_schema_btn.set_sensitive(not busy)
+        self._ob_all_models_btn.set_sensitive(not busy)
+        for _row, btn in self._model_widgets.values():
+            btn.set_sensitive(not busy)
+        self._progress_box.set_visible(busy)
+        if busy:
+            self._progress_label.set_label(text)
+            if fraction is None:
+                self._progress_bar.pulse()
+            else:
+                self._progress_bar.set_fraction(max(0.0, min(1.0, fraction)))
+
+    def _refresh_onboarding_status(self) -> None:
+        rime_dir = user_rime_dir()
+        has_hakka = (rime_dir / "schemas" / "hakka.schema.yaml").is_file()
+        has_ice = (rime_dir / "schemas" / "rime_ice.schema.yaml").is_file()
+        local_bundle = find_builtin_schema_bundle()
+        src_hint = "本地内置包可用" if local_bundle else "将从 GitHub Release 拉取"
+
+        if has_hakka and has_ice:
+            self._ob_schema_row.set_subtitle(f"已就绪 · hakka、rime_ice 已部署至 {rime_dir}")
+            self._ob_schema_btn.set_label("重新部署")
+            self._ob_schema_btn.remove_css_class("suggested-action")
+        else:
+            missing = [s for s, ok in [("hakka", has_hakka), ("rime_ice", has_ice)] if not ok]
+            self._ob_schema_row.set_subtitle(f"待部署（缺少 {', '.join(missing)}）· {src_hint}")
+            self._ob_schema_btn.set_label("部署内置方案")
+            self._ob_schema_btn.add_css_class("suggested-action")
+
+        all_models_ok = True
+        for m in PUBLIC_MODELS:
+            row, btn = self._model_widgets[m["filename"]]
+            target = rime_dir / "models" / m["filename"]
+            if target.is_file() and target.stat().st_size > 0:
+                size_mb = target.stat().st_size / (1024 * 1024)
+                row.set_subtitle(f"已就绪 · {size_mb:.1f} MB（{m['subtitle']}）")
+                btn.set_label("重新下载")
+            else:
+                all_models_ok = False
+                row.set_subtitle(f"未下载 · {m['subtitle']}")
+                btn.set_label("下载")
+        self._ob_all_models_btn.set_label("重新下载全部" if all_models_ok else "全部下载")
+        if all_models_ok:
+            self._ob_all_models_btn.remove_css_class("suggested-action")
+        else:
+            self._ob_all_models_btn.add_css_class("suggested-action")
+
+        ext_state = get_gnome_extension_state()
+        if ext_state == "active":
+            self._ob_ext_row.set_subtitle("已启用 · 可前往「主题」页实时切换 8 套内置配色")
+            self._ob_ext_btn.set_label("已启用")
+            self._ob_ext_btn.set_sensitive(False)
+        elif ext_state == "installed":
+            self._ob_ext_row.set_subtitle("已安装未启用 · 点击右侧按钮开启 macOS 风格候选框主题")
+            self._ob_ext_btn.set_label("启用扩展")
+            self._ob_ext_btn.set_sensitive(True)
+        else:
+            self._ob_ext_row.set_subtitle("未检测到扩展 · 首次安装 .deb 后注销重登 GNOME 即可自动识别")
+            self._ob_ext_btn.set_label("刷新状态")
+            self._ob_ext_btn.set_sensitive(True)
+
+        self._refresh_general_info()
+
+    def _on_deploy_builtin_schemas(self, _btn: Gtk.Button) -> None:
+        if self._busy:
+            return
+        self._set_onboarding_busy(True, "正在部署高峰客语与雾凇拼音方案包…", None)
+
+        def worker() -> None:
+            tmp_bundle: Path | None = None
+            try:
+                bundle = find_builtin_schema_bundle()
+                if bundle is None:
+                    tmp_bundle = user_rime_dir() / ".tmp-builtin-schemas.tar.xz"
+                    url = f"{RELEASE_BASE_URL}/{BUILTIN_SCHEMA_BUNDLE_NAME}"
+
+                    def on_prog(done: int, total: int) -> None:
+                        frac = (done / total) if total > 0 else None
+                        mb = done / (1024 * 1024)
+                        msg = (
+                            f"正在下载方案包：{mb:.1f} / {total / (1024 * 1024):.1f} MB"
+                            if total > 0
+                            else f"正在下载方案包：{mb:.1f} MB"
+                        )
+                        GLib.idle_add(self._set_onboarding_busy, True, msg, frac)
+
+                    download_file_verified(url, tmp_bundle, None, on_prog)
+                    bundle = tmp_bundle
+
+                GLib.idle_add(self._set_onboarding_busy, True, "正在解压方案、词典与 OpenCC 资源…", 0.9)
+                extract_schema_bundle(bundle, user_rime_dir())
+                subprocess.Popen(["ibus", "restart"])
+                GLib.idle_add(self._finish_task, True, "已部署高峰客语与雾凇拼音并重启 IBus")
+            except Exception as exc:
+                GLib.idle_add(self._finish_task, False, f"部署方案失败：{exc}")
+            finally:
+                if tmp_bundle and tmp_bundle.exists():
+                    tmp_bundle.unlink(missing_ok=True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_download_single_model(self, _btn: Gtk.Button, model_spec: dict) -> None:
+        if self._busy:
+            return
+        self._download_models([model_spec])
+
+    def _on_download_all_models(self, _btn: Gtk.Button) -> None:
+        if self._busy:
+            return
+        rime_dir = user_rime_dir()
+        missing = [m for m in PUBLIC_MODELS if not (rime_dir / "models" / m["filename"]).is_file()]
+        self._download_models(missing if missing else list(PUBLIC_MODELS))
+
+    def _download_models(self, specs: list[dict]) -> None:
+        self._set_onboarding_busy(True, f"准备下载 {len(specs)} 个公开模型…", 0.0)
+
+        def worker() -> None:
+            try:
+                total_count = len(specs)
+                for idx, m in enumerate(specs, start=1):
+                    fname = m["filename"]
+                    dest = user_rime_dir() / "models" / fname
+
+                    def on_prog(done: int, total: int, f=fname, i=idx) -> None:
+                        frac = (done / total) if total > 0 else None
+                        mb = done / (1024 * 1024)
+                        msg = (
+                            f"[{i}/{total_count}] 正在下载 {f}：{mb:.1f} / {total / (1024 * 1024):.1f} MB"
+                            if total > 0
+                            else f"[{i}/{total_count}] 正在下载 {f}：{mb:.1f} MB"
+                        )
+                        GLib.idle_add(self._set_onboarding_busy, True, msg, frac)
+
+                    download_file_verified(m["url"], dest, m.get("sha256"), on_prog)
+
+                subprocess.Popen(["ibus", "restart"])
+                names = "、".join(m["filename"] for m in specs)
+                GLib.idle_add(self._finish_task, True, f"模型下载并校验完成（{names}），已重启 IBus")
+            except Exception as exc:
+                GLib.idle_add(self._finish_task, False, f"模型下载失败：{exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_task(self, ok: bool, message: str) -> None:
+        self._set_onboarding_busy(False)
+        self._refresh_onboarding_status()
+        self.add_toast(Adw.Toast.new(message))
+
+    def _on_enable_extension(self, _btn: Gtk.Button) -> None:
+        disable_ibus_tweaker_ms_theme()
+        subprocess.run(
+            ["gnome-extensions", "enable", EXT_UUID],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._theme_settings = open_theme_settings()
+        self._refresh_onboarding_status()
+        if get_gnome_extension_state() == "active":
+            self.add_toast(Adw.Toast.new("已启用 hkrime 候选框主题扩展"))
+        else:
+            self.add_toast(Adw.Toast.new("若刚安装 .deb，请注销重登 GNOME 后自动生效"))
+
+    # ------------------------------------------------------------------
+    # Page 2: 常规（引擎滤镜、候选栏排版、维护）
+    # ------------------------------------------------------------------
+    def _build_general_page(self) -> Adw.PreferencesPage:
         main_page = Adw.PreferencesPage()
         main_page.set_title("常规")
         main_page.set_icon_name("preferences-desktop-keyboard-symbolic")
@@ -318,25 +732,18 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         info_group.set_title("模型与维护")
         main_page.add(info_group)
 
-        rime_dir = user_rime_dir()
-        schemas = sorted(p.stem.replace(".schema", "") for p in (rime_dir / "schemas").glob("*.schema.yaml")) \
-            if (rime_dir / "schemas").is_dir() else []
-        models = sorted(p.name for p in (rime_dir / "models").iterdir() if p.is_file()) \
-            if (rime_dir / "models").is_dir() else []
+        self._schema_row = Adw.ActionRow()
+        self._schema_row.set_title("已安装 v2 方案")
+        info_group.add(self._schema_row)
 
-        schema_row = Adw.ActionRow()
-        schema_row.set_title("已安装 v2 方案")
-        schema_row.set_subtitle(", ".join(schemas) if schemas else "未检测到 schemas/*.schema.yaml")
-        info_group.add(schema_row)
-
-        model_row = Adw.ActionRow()
-        model_row.set_title("已加载语法与神经模型")
-        model_row.set_subtitle(", ".join(models) if models else "未检测到 models/ 文件")
-        info_group.add(model_row)
+        self._model_row = Adw.ActionRow()
+        self._model_row.set_title("已加载语法与神经模型")
+        info_group.add(self._model_row)
+        self._refresh_general_info()
 
         open_row = Adw.ActionRow()
         open_row.set_title("配置目录")
-        open_row.set_subtitle(str(rime_dir))
+        open_row.set_subtitle(str(user_rime_dir()))
         open_btn = Gtk.Button(label="打开文件夹")
         open_btn.set_valign(Gtk.Align.CENTER)
         open_btn.connect("clicked", self._on_open_dir)
@@ -355,7 +762,29 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         apply_row.set_activatable_widget(apply_btn)
         info_group.add(apply_row)
 
-    def _build_theme_page(self) -> None:
+        return main_page
+
+    def _refresh_general_info(self) -> None:
+        rime_dir = user_rime_dir()
+        if self._schema_row is not None:
+            schemas = (
+                sorted(p.stem.replace(".schema", "") for p in (rime_dir / "schemas").glob("*.schema.yaml"))
+                if (rime_dir / "schemas").is_dir()
+                else []
+            )
+            self._schema_row.set_subtitle(", ".join(schemas) if schemas else "未检测到方案，请先在「引导」页部署")
+        if self._model_row is not None:
+            models = (
+                sorted(p.name for p in (rime_dir / "models").iterdir() if p.is_file() and not p.name.endswith(".part"))
+                if (rime_dir / "models").is_dir()
+                else []
+            )
+            self._model_row.set_subtitle(", ".join(models) if models else "未检测到模型，可在「引导」页下载公开模型")
+
+    # ------------------------------------------------------------------
+    # Page 3: 主题（移植自 Android hkrime ThemeTokens）
+    # ------------------------------------------------------------------
+    def _build_theme_page(self) -> Adw.PreferencesPage:
         theme_page = Adw.PreferencesPage()
         theme_page.set_title("主题")
         theme_page.set_icon_name("preferences-desktop-appearance-symbolic")
@@ -412,6 +841,8 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
             row.add_suffix(radio)
             row.set_activatable_widget(radio)
             palette_group.add(row)
+
+        return theme_page
 
     def _on_color_mode_changed(self, row: Adw.ComboRow, _p) -> None:
         if self._theme_settings is None:

@@ -45,7 +45,11 @@ gnome-extensions enable hkrime-theme@hazukieq   # optional: macOS-style candidat
 ibus restart
 ```
 
-> The `.deb` package bundles `ibus-engine-rime`, `ibus-setup-rime`, desktop/icon integration, and the system-wide GNOME Shell extension `hkrime-theme@hazukieq`.
+Then open **首选项 (`ibus-setup-rime`) → 引导** to:
+1. **一键部署内置方案**：离线解压内置的「高峰客语 (`hakka`)」与「雾凇拼音 (`rime_ice`)」方案、词典及 OpenCC 滤镜至 `~/.config/ibus/hkrime/`；
+2. **下载公开语法模型**：按需下载并 SHA-256 校验公开版 KenLM 模型（`hakka.klm`、`zh-hans.klm`，不含任何个人语料或私密权重）。
+
+> The `.deb` package bundles `ibus-engine-rime`, `ibus-setup-rime`, built-in `hakka` & `rime_ice` schemas (`/usr/share/hkrime-ibus/hkrime-builtin-schemas.tar.xz`), desktop/icon integration, and the system-wide GNOME Shell extension `hkrime-theme@hazukieq`.
 
 ### Build Dependencies
 
