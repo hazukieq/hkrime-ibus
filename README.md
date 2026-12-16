@@ -5,7 +5,7 @@
 <h1 align="center">hkrime-ibus</h1>
 
 <p align="center">
-  <b>Linux IBus Desktop Frontend for hkrime</b><br/>
+  <b>Official Linux Desktop (IBus / GNOME) Adaptation of <a href="https://github.com/hazukieq/hkrime">hkrime</a></b><br/>
   Custom statically-linked <code>librime</code> (v2 declarative schemas · KenLM &amp; NeuralLM) · GTK4/Libadwaita Preferences · macOS-inspired GNOME Shell Candidate Theme
 </p>
 
@@ -20,9 +20,9 @@
 
 ## Introduction / 项目简介
 
-**hkrime-ibus** is the Linux IBus desktop frontend derived from upstream [`rime/ibus-rime`](https://github.com/rime/ibus-rime), tailored for the **hkrime** input method ecosystem (supporting Hakka dialects, Mandarin, Double Pinyin, Wubi, Stroke, and arbitrary Rime v2 declarative schemas).
+**hkrime-ibus** is the official **Linux desktop adaptation** of [**hkrime**](https://github.com/hazukieq/hkrime) (derived from upstream [`rime/ibus-rime`](https://github.com/rime/ibus-rime)), bringing the complete **hkrime** input method ecosystem—supporting Hakka dialects, Mandarin, Double Pinyin, Wubi, Stroke, and arbitrary Rime v2 declarative schemas—to Linux / GNOME desktops.
 
-Instead of depending on a system `librime.so` or LevelDB, `hkrime-ibus` statically links the customized `hkrime` `librime 1.17.0` engine—bringing Android `hkrime`'s full decoding pipeline, KenLM + INT8 NeuralLM sentence rescoring, binary userdb, and `ThemeTokens` color palettes directly to the Linux GNOME desktop.
+Instead of depending on a system `librime.so` or LevelDB, `hkrime-ibus` statically links the customized [`hkrime`](https://github.com/hazukieq/hkrime) `librime 1.17.0` engine—bringing Android `hkrime`'s full decoding pipeline, KenLM + INT8 NeuralLM sentence rescoring, binary userdb, and `ThemeTokens` color palettes directly to the Linux GNOME desktop.
 
 ### Key Features / 核心特性
 
@@ -80,14 +80,35 @@ ibus restart
 
 ---
 
-## Upstream & Credits / 上游与致谢
+## Related Projects & References / 关联项目与引用参考
 
-This project is built upon the upstream **Rime** and **ibus-rime** ecosystem:
+### Project Ecosystem / 关联项目
+
+- **Android Main Repo (`hkrime`)**: https://github.com/hazukieq/hkrime — Android 输入法本体与方案生态（本仓库为 `hkrime` 的 Linux 桌面端 IBus / GNOME 适配）
+- **Hakka Dialect Digitalization**: https://github.com/hazukieq/Yulin-gaofeng-hakka — 广西玉林高峰镇客家方言数字化整理参考
+
+### Upstream & Open-Source References / 上游与开源参考
 
 - **Rime Project Home**: [rime.im](https://rime.im)
-- **Upstream `ibus-rime`**: https://github.com/rime/ibus-rime (Author: GONG Chen)
-- **Upstream `librime`**: https://github.com/rime/librime
+- **Upstream `ibus-rime`**: https://github.com/rime/ibus-rime (Author: GONG Chen) — IBus frontend foundation
+- **Upstream `librime`**: https://github.com/rime/librime — Core Rime input method engine
 - **Rime with IBus Wiki**: https://github.com/rime/home/wiki/RimeWithIBus
+- **IBus (Intelligent Input Bus)**: https://github.com/ibus/ibus — Linux input method framework & `IBusPropType` specification
+- **GNOME Shell & Libadwaita**: [GNOME Human Interface Guidelines](https://developer.gnome.org/hig/) · [GNOME Shell `ibusCandidatePopup`](https://gitlab.gnome.org/GNOME/gnome-shell) · [Libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/)
+- **OpenCC**: https://github.com/BYVoid/OpenCC — Simplified/Traditional Chinese & Emoji/Kaomoji conversion
+- **Rime Ice (`rime-ice`)**: https://github.com/iDvel/rime-ice — Mandarin lexicon & dictionary reference
+
+### Academic References / 学术参考
+
+- **Dialect & Phonology**：广西大学硕士学位论文《玉林市高峰镇客家方言研究》、《廣韻》、Ferguson (1959) *Diglossia*。
+- **Decoding & Language Models**：
+  - Chen, Z. & Lee, K.-F. (2000). *A New Statistical Approach to Chinese Pinyin Input*. ACL 2000.
+  - Heafield, K. (2011). *KenLM: Faster and Smaller Language Model Queries*. WMT 2011.
+  - Heafield, K. et al. (2013). *Scalable Modified Kneser-Ney Language Model Estimation*. ACL 2013.
+  - Cho, K. et al. (2014). *Learning Phrase Representations using RNN Encoder–Decoder for Statistical Machine Translation* (GRU). EMNLP 2014.
+  - Devlin, J. et al. (2014). *Fast and Robust Neural Network Joint Models for Statistical Machine Translation* (Self-Normalization). ACL 2014.
+  - Grave, E., Joulin, A. & Usunier, N. (2017). *Improving Neural Language Models with a Continuous Cache*. ICLR 2017.
+- **Authorship & Attribution**：应用图标所有者与高峰客语输入方案（`hakka`）作者为 **叶月绘梨依**。
 - **License**: [GPLv3-or-later](LICENSE)
 
 ---
