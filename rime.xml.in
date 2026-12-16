@@ -21,6 +21,7 @@
 			<description>Rime Input Method Engine</description>
 			<rank>0</rank>
 			<symbol>&#x37A2;</symbol>
+			<setup>@CMAKE_INSTALL_FULL_LIBEXECDIR@/ibus-rime/ibus-setup-rime</setup>
 		</engine>
 	</engines>
 </component>

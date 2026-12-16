@@ -1,0 +1,326 @@
+#!/usr/bin/python3
+"""Native GNOME (GTK4 + Libadwaita) preferences dialog for hkrime ibus-rime."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import gi
+import yaml
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+
+def user_rime_dir() -> Path:
+    cfg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(cfg) if cfg else Path.home() / ".config"
+    return base / "ibus" / "rime"
+
+
+def custom_yaml_path() -> Path:
+    return user_rime_dir() / "ibus_rime.custom.yaml"
+
+
+def load_patch() -> dict:
+    path = custom_yaml_path()
+    if not path.is_file():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+        if isinstance(data, dict) and isinstance(data.get("patch"), dict):
+            return dict(data["patch"])
+    except Exception as exc:
+        print(f"ibus-setup-rime: failed reading {path}: {exc}", file=sys.stderr)
+    return {}
+
+
+def save_patch(patch: dict) -> None:
+    path = custom_yaml_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"patch": patch}
+    tmp = path.with_suffix(".yaml.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(doc, f, allow_unicode=True, sort_keys=True)
+    tmp.replace(path)
+
+
+def read_bool(patch: dict, key: str, default: bool) -> bool:
+    if key in patch:
+        return bool(patch[key])
+    parts = key.split("/")
+    cur = patch
+    for p in parts:
+        if isinstance(cur, dict) and p in cur:
+            cur = cur[p]
+        else:
+            return default
+    return bool(cur)
+
+
+def read_str(patch: dict, key: str, default: str) -> str:
+    if key in patch and patch[key] is not None:
+        return str(patch[key])
+    parts = key.split("/")
+    cur = patch
+    for p in parts:
+        if isinstance(cur, dict) and p in cur:
+            cur = cur[p]
+        else:
+            return default
+    return str(cur) if cur is not None else default
+
+
+PREEDIT_STYLES = [
+    ("composition", "拼音编码（composition）"),
+    ("preview", "首选预览（preview）"),
+]
+
+CURSOR_TYPES = [
+    ("insert", "插入光标（insert）"),
+    ("select", "选择光标（select）"),
+]
+
+COLOR_SCHEMES = [
+    ("", "跟随系统默认"),
+    ("aqua", "Aqua（水蓝）"),
+    ("azure", "Azure（天蓝）"),
+    ("ink", "Ink（墨黑）"),
+    ("luna", "Luna（明黄）"),
+]
+
+
+class RimePreferencesWindow(Adw.PreferencesWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app)
+        self.set_title("Rime 输入法首选项")
+        self.set_default_size(560, 620)
+        self.set_search_enabled(False)
+
+        self._patch = load_patch()
+        self._dirty = False
+
+        # --- Page 1: 外观与滤镜 ---
+        main_page = Adw.PreferencesPage()
+        main_page.set_title("常规")
+        main_page.set_icon_name("preferences-desktop-keyboard-symbolic")
+        self.add(main_page)
+
+        # Group 1: 引擎与滤镜（hkrime 定制）
+        filter_group = Adw.PreferencesGroup()
+        filter_group.set_title("引擎与滤镜")
+        filter_group.set_description("修改后点击底部「应用并重启 IBus」生效")
+        main_page.add(filter_group)
+
+        self.sw_traditional = self._add_switch(
+            filter_group,
+            "繁体输出",
+            "通过 OpenCC 将输出转换为繁体中文",
+            "hkrime/traditional",
+            False,
+        )
+        self.sw_emoji = self._add_switch(
+            filter_group,
+            "Emoji 联想",
+            "在候选中附带匹配的彩色 Emoji 表情",
+            "hkrime/emoji",
+            True,
+        )
+        self.sw_ywz = self._add_switch(
+            filter_group,
+            "颜文字联想",
+            "在候选中附带匹配的颜文字",
+            "hkrime/ywz",
+            True,
+        )
+        self.sw_custom_phrase = self._add_switch(
+            filter_group,
+            "自定义短语",
+            "启用 custom_phrase.txt 固定短语直出",
+            "hkrime/custom_phrase",
+            True,
+        )
+        self.sw_grammar = self._add_switch(
+            filter_group,
+            "KenLM 语法模型",
+            "使用 .klm 语法模型优化整句解码排序",
+            "hkrime/grammar",
+            True,
+        )
+
+        # Group 2: 候选栏与外观
+        style_group = Adw.PreferencesGroup()
+        style_group.set_title("候选栏与外观")
+        main_page.add(style_group)
+
+        self.sw_horizontal = self._add_switch(
+            style_group,
+            "候选栏横排显示",
+            "开启为横向排列，关闭为纵向排列",
+            "style/horizontal",
+            False,
+        )
+        self.sw_inline = self._add_switch(
+            style_group,
+            "行内嵌入编码",
+            "在输入框光标处直接预览当前编码或候选",
+            "style/inline_preedit",
+            True,
+        )
+        self.cb_preedit = self._add_combo(
+            style_group,
+            "行内嵌入样式",
+            "style/preedit_style",
+            PREEDIT_STYLES,
+            "composition",
+        )
+        self.cb_cursor = self._add_combo(
+            style_group,
+            "编辑光标样式",
+            "style/cursor_type",
+            CURSOR_TYPES,
+            "insert",
+        )
+        self.cb_color = self._add_combo(
+            style_group,
+            "高亮配色方案",
+            "style/color_scheme",
+            COLOR_SCHEMES,
+            "",
+        )
+
+        # Group 3: 模型状态与维护操作
+        info_group = Adw.PreferencesGroup()
+        info_group.set_title("模型与维护")
+        main_page.add(info_group)
+
+        rime_dir = user_rime_dir()
+        schemas = sorted(p.stem.replace(".schema", "") for p in (rime_dir / "schemas").glob("*.schema.yaml")) \
+            if (rime_dir / "schemas").is_dir() else []
+        models = sorted(p.name for p in (rime_dir / "models").iterdir() if p.is_file()) \
+            if (rime_dir / "models").is_dir() else []
+
+        schema_row = Adw.ActionRow()
+        schema_row.set_title("已安装 v2 方案")
+        schema_row.set_subtitle(", ".join(schemas) if schemas else "未检测到 schemas/*.schema.yaml")
+        info_group.add(schema_row)
+
+        model_row = Adw.ActionRow()
+        model_row.set_title("已加载语法与神经模型")
+        model_row.set_subtitle(", ".join(models) if models else "未检测到 models/ 文件")
+        info_group.add(model_row)
+
+        open_row = Adw.ActionRow()
+        open_row.set_title("配置目录")
+        open_row.set_subtitle(str(rime_dir))
+        open_btn = Gtk.Button(label="打开文件夹")
+        open_btn.set_valign(Gtk.Align.CENTER)
+        open_btn.connect("clicked", self._on_open_dir)
+        open_row.add_suffix(open_btn)
+        open_row.set_activatable_widget(open_btn)
+        info_group.add(open_row)
+
+        apply_row = Adw.ActionRow()
+        apply_row.set_title("保存并应用")
+        apply_row.set_subtitle("写入 ibus_rime.custom.yaml 并重启 IBus 使配置生效")
+        apply_btn = Gtk.Button(label="应用并重启 IBus")
+        apply_btn.add_css_class("suggested-action")
+        apply_btn.set_valign(Gtk.Align.CENTER)
+        apply_btn.connect("clicked", self._on_apply)
+        apply_row.add_suffix(apply_btn)
+        apply_row.set_activatable_widget(apply_btn)
+        info_group.add(apply_row)
+
+    def _add_switch(
+        self,
+        group: Adw.PreferencesGroup,
+        title: str,
+        subtitle: str,
+        key: str,
+        default: bool,
+    ) -> Adw.SwitchRow:
+        row = Adw.SwitchRow()
+        row.set_title(title)
+        row.set_subtitle(subtitle)
+        row.set_active(read_bool(self._patch, key, default))
+        row.connect("notify::active", lambda r, _p, k=key: self._set_key(k, r.get_active()))
+        group.add(row)
+        return row
+
+    def _add_combo(
+        self,
+        group: Adw.PreferencesGroup,
+        title: str,
+        key: str,
+        options: list[tuple[str, str]],
+        default: str,
+    ) -> Adw.ComboRow:
+        row = Adw.ComboRow()
+        row.set_title(title)
+        model = Gtk.StringList.new([label for _, label in options])
+        row.set_model(model)
+        cur = read_str(self._patch, key, default)
+        selected_idx = 0
+        for idx, (val, _) in enumerate(options):
+            if val == cur:
+                selected_idx = idx
+                break
+        row.set_selected(selected_idx)
+
+        def on_changed(r: Adw.ComboRow, _p) -> None:
+            idx = r.get_selected()
+            if 0 <= idx < len(options):
+                val = options[idx][0]
+                if val == "":
+                    self._patch.pop(key, None)
+                else:
+                    self._patch[key] = val
+                self._dirty = True
+
+        row.connect("notify::selected", on_changed)
+        group.add(row)
+        return row
+
+    def _set_key(self, key: str, value: object) -> None:
+        self._patch[key] = value
+        self._dirty = True
+
+    def _on_open_dir(self, _btn: Gtk.Button) -> None:
+        rime_dir = user_rime_dir()
+        rime_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(rime_dir)])
+
+    def _on_apply(self, _btn: Gtk.Button) -> None:
+        try:
+            save_patch(self._patch)
+            self._dirty = False
+            subprocess.Popen(["ibus", "restart"])
+            self.add_toast(Adw.Toast.new("已保存配置并重启 IBus"))
+        except Exception as exc:
+            self.add_toast(Adw.Toast.new(f"保存失败：{exc}"))
+
+
+class RimeSetupApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="im.rime.IBusRimeSetup",
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+
+    def do_activate(self) -> None:
+        win = self.get_active_window()
+        if win is None:
+            win = RimePreferencesWindow(self)
+        win.present()
+
+
+def main() -> int:
+    app = RimeSetupApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
