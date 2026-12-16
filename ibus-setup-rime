@@ -150,8 +150,12 @@ def read_str(patch: dict, key: str, default: str) -> str:
 
 
 def open_theme_settings() -> Gio.Settings | None:
-    schema_dir = Path.home() / ".local" / "share" / "gnome-shell" / "extensions" / EXT_UUID / "schemas"
-    if not (schema_dir / "gschemas.compiled").is_file():
+    candidates = [
+        Path.home() / ".local" / "share" / "gnome-shell" / "extensions" / EXT_UUID / "schemas",
+        Path("/usr/share/gnome-shell/extensions") / EXT_UUID / "schemas",
+    ]
+    schema_dir = next((d for d in candidates if (d / "gschemas.compiled").is_file()), None)
+    if schema_dir is None:
         return None
     try:
         src = Gio.SettingsSchemaSource.new_from_directory(

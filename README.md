@@ -35,6 +35,18 @@ Instead of depending on a system `librime.so` or LevelDB, `hkrime-ibus` statical
 
 ## Build & Installation / 构建与安装
 
+### Quick Install via `.deb` (Ubuntu 24.04 amd64)
+
+Download `hkrime-ibus_*_ubuntu24.04_amd64.deb` from [GitHub Releases](https://github.com/hazukieq/hkrime-ibus/releases), then install:
+
+```bash
+sudo apt install ./hkrime-ibus_*_ubuntu24.04_amd64.deb
+gnome-extensions enable hkrime-theme@hazukieq   # optional: macOS-style candidate theme
+ibus restart
+```
+
+> The `.deb` package bundles `ibus-engine-rime`, `ibus-setup-rime`, desktop/icon integration, and the system-wide GNOME Shell extension `hkrime-theme@hazukieq`.
+
 ### Build Dependencies
 
 - `cmake >= 3.18`、`pkg-config`、C++17 compiler
