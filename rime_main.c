@@ -1,4 +1,4 @@
-// ibus-rime program entry
+// ibus-rime program entry (customized hkrime librime engine)
 
 #include "rime_config.h"
 #include <stdlib.h>
@@ -14,25 +14,19 @@
 #include "rime_engine.h"
 #include "rime_settings.h"
 
-#ifdef USE_HKRIME_ENGINE
-extern void hkrime_register_modules(const char* user_data_dir);
-extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
-#endif
-
-// TODO:
 #define _(x) (x)
 
 #define DISTRIBUTION_NAME _("Rime")
 #define DISTRIBUTION_CODE_NAME "ibus-rime"
 #define DISTRIBUTION_VERSION IBUS_RIME_VERSION
 
+extern void hkrime_register_modules(const char* user_data_dir);
+extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
+
 RimeApi *rime_api = NULL;
 
-static const char* get_ibus_rime_user_data_dir(char *path) {
-  const char* home = getenv("HOME");
-  strcpy(path, home);
-  strcat(path, "/.config/ibus/rime");
-  return path;
+static gchar* build_ibus_rime_user_data_dir(void) {
+  return g_build_filename(g_get_user_config_dir(), "ibus", "rime", NULL);
 }
 
 static void show_message(const char* summary, const char* details) {
@@ -41,7 +35,6 @@ static void show_message(const char* summary, const char* details) {
   g_object_unref(notice);
 }
 
-#ifdef USE_HKRIME_ENGINE
 static gboolean apply_desktop_options_idle(gpointer data) {
   RimeSessionId session_id = (RimeSessionId)(uintptr_t)data;
   if (rime_api && session_id && rime_api->find_session(session_id)) {
@@ -49,28 +42,25 @@ static gboolean apply_desktop_options_idle(gpointer data) {
   }
   return G_SOURCE_REMOVE;
 }
-#endif
 
 static void notification_handler(void* context_object,
                                  RimeSessionId session_id,
                                  const char* message_type,
                                  const char* message_value) {
-#ifdef USE_HKRIME_ENGINE
   if (message_type && !strcmp(message_type, "schema") && session_id) {
-    // 避開 librime Service::Notify 非遞歸鎖，投遞到 GLib 主循環下一幀設置濾鏡選項
+    // 避開 librime Service::Notify 非遞歸鎖，投遞到 GLib 主循環下一幀同步濾鏡選項
     g_idle_add(apply_desktop_options_idle, (gpointer)(uintptr_t)session_id);
     return;
   }
-#endif
-  if (!strcmp(message_type, "deploy")) {
-    if (!strcmp(message_value, "start")) {
+  if (message_type && !strcmp(message_type, "deploy")) {
+    if (message_value && !strcmp(message_value, "start")) {
       show_message(_("Rime is under maintenance ..."), NULL);
     }
-    else if (!strcmp(message_value, "success")) {
+    else if (message_value && !strcmp(message_value, "success")) {
       show_message(_("Rime is ready."), NULL);
       ibus_rime_load_settings();
     }
-    else if (!strcmp(message_value, "failure")) {
+    else if (message_value && !strcmp(message_value, "failure")) {
       show_message(_("Rime has encountered an error."),
                    _("See /tmp/rime.ibus.ERROR for details."));
     }
@@ -87,8 +77,7 @@ static void fill_traits(RimeTraits *traits) {
 }
 
 void ibus_rime_start(gboolean full_check) {
-  char user_data_dir[512] = {0};
-  get_ibus_rime_user_data_dir(user_data_dir);
+  gchar *user_data_dir = build_ibus_rime_user_data_dir();
   if (!g_file_test(user_data_dir, G_FILE_TEST_IS_DIR)) {
     g_mkdir_with_parents(user_data_dir, 0700);
   }
@@ -97,13 +86,11 @@ void ibus_rime_start(gboolean full_check) {
   ibus_rime_traits.user_data_dir = user_data_dir;
 
   rime_api->initialize(&ibus_rime_traits);
-#ifdef USE_HKRIME_ENGINE
   hkrime_register_modules(user_data_dir);
-#endif
   if (rime_api->start_maintenance((Bool)full_check)) {
-    // update frontend config
     rime_api->deploy_config_file("ibus_rime.yaml", "config_version");
   }
+  g_free(user_data_dir);
 }
 
 void ibus_rime_stop() {
@@ -162,7 +149,6 @@ static void rime_with_ibus() {
 }
 
 static void sigterm_cb(int sig) {
-  // Notify the main program to exit.
   ibus_quit();
 }
 

@@ -9,9 +9,9 @@
 
 extern RimeApi *rime_api;
 
-#ifdef USE_HKRIME_ENGINE
 extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
-#endif
+extern void hkrime_on_commit(const char* schema_id, const char* committed_utf8);
+extern void hkrime_on_editor_boundary(void);
 
 typedef struct _IBusRimeEngine IBusRimeEngine;
 typedef struct _IBusRimeEngineClass IBusRimeEngineClass;
@@ -43,17 +43,8 @@ static void ibus_rime_engine_focus_out (IBusEngine *engine);
 static void ibus_rime_engine_reset (IBusEngine *engine);
 static void ibus_rime_engine_enable (IBusEngine *engine);
 static void ibus_rime_engine_disable (IBusEngine *engine);
-static void ibus_engine_set_cursor_location (IBusEngine *engine,
-                                             gint x,
-                                             gint y,
-                                             gint w,
-                                             gint h);
-static void ibus_rime_engine_set_capabilities (IBusEngine *engine,
-                                               guint caps);
 static void ibus_rime_engine_page_up (IBusEngine *engine);
 static void ibus_rime_engine_page_down (IBusEngine *engine);
-static void ibus_rime_engine_cursor_up (IBusEngine *engine);
-static void ibus_rime_engine_cursor_down (IBusEngine *engine);
 static void ibus_rime_engine_candidate_clicked (IBusEngine *engine,
                                                 guint index,
                                                 guint button,
@@ -61,10 +52,6 @@ static void ibus_rime_engine_candidate_clicked (IBusEngine *engine,
 static void ibus_rime_engine_property_activate (IBusEngine *engine,
                                                 const gchar *prop_name,
                                                 guint prop_state);
-static void ibus_rime_engine_property_show (IBusEngine *engine,
-                                            const gchar *prop_name);
-static void ibus_rime_engine_property_hide (IBusEngine *engine,
-                                            const gchar *prop_name);
 
 static void ibus_rime_engine_update (IBusRimeEngine *rime_engine);
 
@@ -99,9 +86,7 @@ ibus_rime_create_session (IBusRimeEngine *rime_engine)
       g_ibus_rime_settings.preedit_style == PREEDIT_STYLE_COMPOSITION &&
       g_ibus_rime_settings.cursor_type == CURSOR_TYPE_INSERT;
   rime_api->set_option(rime_engine->session_id, "soft_cursor", !inline_caret);
-#ifdef USE_HKRIME_ENGINE
   hkrime_apply_desktop_options(rime_api, rime_engine->session_id);
-#endif
 }
 
 static void
@@ -127,6 +112,18 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
                            PROP_TYPE_NORMAL,
                            label,
                            IBUS_RIME_ICONS_DIR "/zh.png",
+                           tips,
+                           TRUE,
+                           TRUE,
+                           PROP_STATE_UNCHECKED,
+                           NULL);
+  ibus_prop_list_append(rime_engine->props, prop);
+  label = ibus_text_new_from_static_string("简/繁");
+  tips = ibus_text_new_from_static_string(_("Toggle Simplified/Traditional"));
+  prop = ibus_property_new("ScriptConvert",
+                           PROP_TYPE_NORMAL,
+                           label,
+                           NULL,
                            tips,
                            TRUE,
                            TRUE,
@@ -203,12 +200,14 @@ ibus_rime_engine_focus_in (IBusEngine *engine)
 static void
 ibus_rime_engine_focus_out (IBusEngine *engine)
 {
+  hkrime_on_editor_boundary();
 }
 
 static void
 ibus_rime_engine_reset (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  hkrime_on_editor_boundary();
 
   if (rime_engine->session_id) {
     rime_api->clear_composition(rime_engine->session_id);
@@ -228,6 +227,7 @@ static void
 ibus_rime_engine_disable (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  hkrime_on_editor_boundary();
   if (rime_engine->session_id) {
     rime_api->destroy_session(rime_engine->session_id);
     rime_engine->session_id = 0;
@@ -306,6 +306,7 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
     text = ibus_text_new_from_string(commit.text);
     // the text object will be released by ibus
     ibus_engine_commit_text((IBusEngine *)rime_engine, text);
+    hkrime_on_commit(rime_engine->status.schema_id, commit.text);
     rime_api->free_commit(&commit);
   }
 
@@ -558,9 +559,21 @@ static void ibus_rime_engine_property_activate (IBusEngine *engine,
   extern void ibus_rime_stop();
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
   if (!strcmp("deploy", prop_name)) {
+    if (rime_engine->session_id) {
+      rime_api->destroy_session(rime_engine->session_id);
+      rime_engine->session_id = 0;
+    }
     ibus_rime_stop();
     ibus_rime_start(TRUE);
+    ibus_rime_create_session(rime_engine);
     ibus_rime_engine_update(rime_engine);
+  }
+  else if (!strcmp("ScriptConvert", prop_name)) {
+    if (rime_engine->session_id) {
+      Bool next = !rime_api->get_option(rime_engine->session_id, "global_script_convert");
+      rime_api->set_option(rime_engine->session_id, "global_script_convert", next);
+      ibus_rime_engine_update(rime_engine);
+    }
   }
   else if (!strcmp("sync", prop_name)) {
     // in the case a maintenance thread has already been started

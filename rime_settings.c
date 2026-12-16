@@ -46,7 +46,7 @@ ibus_rime_load_settings()
 
   RimeConfig config = {0};
   if (!rime_api->config_open("ibus_rime", &config)) {
-    g_error("error loading settings for ibus_rime");
+    g_warning("ibus_rime.yaml not found, using built-in default settings");
     return;
   }
 
