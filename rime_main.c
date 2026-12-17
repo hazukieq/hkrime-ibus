@@ -9,7 +9,7 @@
 #include <glib-object.h>
 #include <glib/gstdio.h>
 #include <ibus.h>
-#include <libnotify/notify.h>
+#include "rime_notification.h"
 #include <rime_api.h>
 #include "rime_engine.h"
 #include "rime_settings.h"
@@ -29,10 +29,14 @@ static gchar* build_ibus_rime_user_data_dir(void) {
   return g_build_filename(g_get_user_config_dir(), "ibus", "hkrime", NULL);
 }
 
-static void show_message(const char* summary, const char* details) {
-  NotifyNotification* notice = notify_notification_new(summary, details, NULL);
-  notify_notification_show(notice, NULL);
-  g_object_unref(notice);
+static gboolean handle_deploy(gpointer data) {
+  RimeUpdate update = GPOINTER_TO_INT(data);
+  if (update == RIME_UPDATE_SUCCESS)
+    ibus_rime_load_settings();
+  else if (update == RIME_UPDATE_FAILURE)
+    g_warning("hkrime maintenance failed. Check /tmp/rime.ibus.ERROR");
+  ibus_rime_notify(update);
+  return G_SOURCE_REMOVE;
 }
 
 static gboolean apply_desktop_options_idle(gpointer data) {
@@ -52,19 +56,15 @@ static void notification_handler(void* context_object,
     g_idle_add(apply_desktop_options_idle, (gpointer)(uintptr_t)session_id);
     return;
   }
-  if (message_type && !strcmp(message_type, "deploy")) {
-    if (message_value && !strcmp(message_value, "start")) {
-      show_message(_("Rime is under maintenance ..."), NULL);
-    }
-    else if (message_value && !strcmp(message_value, "success")) {
-      show_message(_("Rime is ready."), NULL);
-      ibus_rime_load_settings();
-    }
-    else if (message_value && !strcmp(message_value, "failure")) {
-      show_message(_("Rime has encountered an error."),
-                   _("See /tmp/rime.ibus.ERROR for details."));
-    }
-    return;
+  // librime runs maintenance on its worker thread. Serialize settings
+  // changes and notification timers with the engine's UI callbacks.
+  if (g_strcmp0(message_type, "deploy") == 0) {
+    if (g_strcmp0(message_value, "start") == 0)
+      g_idle_add(handle_deploy, GINT_TO_POINTER(RIME_UPDATE_START));
+    else if (g_strcmp0(message_value, "success") == 0)
+      g_idle_add(handle_deploy, GINT_TO_POINTER(RIME_UPDATE_SUCCESS));
+    else if (g_strcmp0(message_value, "failure") == 0)
+      g_idle_add(handle_deploy, GINT_TO_POINTER(RIME_UPDATE_FAILURE));
   }
 }
 
@@ -127,10 +127,6 @@ static void rime_with_ibus() {
     exit(1);
   }
 
-  if (!notify_init("ibus-rime")) {
-    g_error("notify_init failed");
-    exit(1);
-  }
   rime_api->set_notification_handler(notification_handler, NULL);
 
   RIME_STRUCT(RimeTraits, ibus_rime_traits);
@@ -144,7 +140,6 @@ static void rime_with_ibus() {
   ibus_main();
 
   ibus_rime_stop();
-  notify_uninit();
 
   g_object_unref(factory);
   g_object_unref(bus);

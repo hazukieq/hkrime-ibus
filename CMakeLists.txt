@@ -25,10 +25,6 @@ pkg_check_modules(IBus REQUIRED ibus-1.0)
 include_directories(${IBus_INCLUDE_DIRS})
 link_directories(${IBus_LIBRARY_DIRS})
 
-pkg_check_modules(LIBNOTIFY REQUIRED libnotify)
-include_directories(${LIBNOTIFY_INCLUDE_DIRS})
-link_directories(${LIBNOTIFY_LIBRARY_DIRS})
-
 # Build customized hkrime librime statically (no LevelDB, no octagram, includes v2 compiler + ONCT + binary userdb)
 list(APPEND CMAKE_MODULE_PATH "${HKRIME_JNI_DIR}/librime/cmake")
 
@@ -79,6 +75,7 @@ include_directories(
 
 set(IBUS_RIME_SRCS
   rime_main.c
+  rime_notification.c
   rime_engine.c
   rime_settings.c
   hkrime_modules.cc
@@ -87,7 +84,6 @@ set(IBUS_RIME_SRCS
 add_executable(ibus-engine-rime ${IBUS_RIME_SRCS} ${HKRIME_ENGINE_SRCS})
 target_link_libraries(ibus-engine-rime
   ${IBus_LIBRARIES}
-  ${LIBNOTIFY_LIBRARIES}
   rime-static
   glog
   yaml-cpp

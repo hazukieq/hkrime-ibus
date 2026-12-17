@@ -29,6 +29,7 @@ Instead of depending on a system `librime.so` or LevelDB, `hkrime-ibus` statical
 - **Statically-Linked Custom `librime` Engine**：内置 `hkrime` 定制版 `librime 1.17.0`（零外部 `librime.so` / `libleveldb.so` 依赖），原生支持 v2 声明式方案编译、ONCT 音位槽解码器、高性能二进制用户词库（`BinaryUserDb`）、KenLM 语法模型与端侧 INT8 神经句级精排（`NeuralLmEngine` + Continuous Cache）。
 - **Native GTK4 / Libadwaita Preferences (`ibus-setup-rime`)**：macOS 风格侧栏首选项，使用 GTK4 和 Libadwaita 构建，同时接入 **GNOME 设置 → 键盘 → 输入源 → 首选项** 与顶栏 IBus 托盘菜单，支持一键切换繁体输出、Emoji/颜文字联想、自定义短语、KenLM 语法、每页候选词数量（3–10）、横/竖排与行内预编辑样式。
 - **macOS-Inspired GNOME Shell Theme Extension (`hkrime-theme@hazukieq`)**：完整移植 Android 端 `ThemeTokens` 的 8 套内置主题（苹果浅色 / 苹果深色 / 暖纸护眼 / 樱花浅粉 / 抹茶青绿 / 经典白蓝 / GitHub / MD3 主题色）及配套深色方案，支持实时热切换、隐藏空翻页栏、以及根据光标所在工作区与候选窗实际高度自动选择上下位置。
+- **桌面通知**：部署和同步在 800 毫秒内结束时只通知结果。耗时较长时先显示更新提示，完成后替换为结果。通知通过会话 D-Bus 异步发送。
 - **候选窗与焦点**：在「候选窗」页预览横竖排、每页数量与配色。主题单独保存，输入设置需点击「应用并重启 IBus」。输入框失焦时取消未上屏的组合，重新聚焦后从空状态开始。安装高峰客语方案并完成构建后，可运行 `script/test-focus.sh` 在独立 D-Bus 中测试 `build-hkrime/ibus-engine-rime`。
 - **Isolated User Data Directory**：独立使用 `~/.config/ibus/hkrime`（遵循 `XDG_CONFIG_HOME`），与系统原版 `ibus-rime` 数据互不干扰。
 
@@ -56,13 +57,12 @@ Then open **首选项 (`ibus-setup-rime`) → 引导** to:
 
 - `cmake >= 3.18`、`pkg-config`、C++17 compiler
 - `libibus-1.0` (development package)
-- `libnotify` (development package)
 - `glog`、`yaml-cpp`、`marisa`、`opencc`、`boost_regex` (development packages)
 - `hkrime` customized `rime-jni` source tree (passed via `-DHKRIME_JNI_DIR=...`)
 
 ### Runtime Dependencies
 
-- `ibus`、`libibus-1.0`、`libnotify`
+- `ibus`、`libibus-1.0`
 - `python3`、`python3-gi`、`python3-yaml`、`gir1.2-gtk-4.0`、`gir1.2-adw-1` (for `ibus-setup-rime`)
 - `gnome-shell` 45–48 (optional, for the `hkrime-theme@hazukieq` candidate popup theme extension)
 

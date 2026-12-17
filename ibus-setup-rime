@@ -16,7 +16,7 @@ import yaml
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk  # noqa: E402
 
 
 EXT_UUID = "hkrime-theme@hazukieq"
@@ -35,15 +35,15 @@ BUILTIN_SCHEMA_PATHS = [
 PUBLIC_MODELS = [
     {
         "filename": "hakka.klm",
-        "title": "高峰客语语法模型（hakka.klm）",
-        "subtitle": "公开版客语 KenLM 整句模型 · 约 1.2 MB",
+        "title": "高峰客语",
+        "size": "1.2 MB",
         "url": f"{RELEASE_BASE_URL}/hakka.klm",
         "sha256": "d68d88f5ef47d7b680efdb3dc445bd359e6479aa9610433a45a42cf5e5d2dc5a",
     },
     {
         "filename": "zh-hans.klm",
-        "title": "通用中文语法模型（zh-hans.klm）",
-        "subtitle": "公开版简体中文 KenLM 整句模型 · 约 14.0 MB",
+        "title": "通用中文",
+        "size": "14 MB",
         "url": f"{RELEASE_BASE_URL}/zh-hans.klm",
         "sha256": "d5705a8f8efa41733f75ec4a61ee76331ca634150ff01ff5c3c5892a2b84ffbf",
     },
@@ -312,7 +312,7 @@ def get_gnome_extension_state() -> str:
             stderr=subprocess.DEVNULL,
         )
         for line in out.splitlines():
-            if "ACTIVE" in line or "ENABLED" in line:
+            if line.strip() in ("State: ACTIVE", "State: ENABLED"):
                 return "active"
         return "installed"
     except Exception:
@@ -393,6 +393,102 @@ def make_swatch(bar_hex: str, border_hex: str, accent_hex: str) -> Gtk.Widget:
     return box
 
 
+LANDSCAPE = b"""
+    <svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 360 150">
+      <defs>
+        <linearGradient id="sky" x2="0" y2="1">
+          <stop stop-color="#77baff"/><stop offset="1" stop-color="#ffe1bd"/>
+        </linearGradient>
+        <linearGradient id="mist">
+          <stop stop-color="white" stop-opacity="0"/><stop offset=".53" stop-color="white"/>
+        </linearGradient>
+        <mask id="fade"><rect width="360" height="150" fill="url(#mist)"/></mask>
+      </defs>
+      <g mask="url(#fade)">
+        <rect width="360" height="150" fill="url(#sky)"/>
+        <circle cx="261" cy="58" r="29" fill="#fff3c8"/>
+        <path fill="#98b8dc" d="M0 130L143 66L178 80L212 51L241 76L267 89L324 45L360 55V150H0Z"/>
+        <path fill="#6695c7" d="M0 150L130 89L149 95L187 72L252 109L288 88L337 66L360 74V150Z"/>
+        <path fill="#477db6" d="M0 150L134 110L174 93L211 110L249 115L320 81L360 63V150Z"/>
+        <path fill="#b6d9ef" d="M0 115H360V150H0Z"/>
+        <path fill="#f6f9ee" opacity=".85" d="M211 117h60l-45 2h-23zM250 123h37l-42 2zM151 129h84l-42 2z"/>
+        <path fill="#265e96" d="M360 81L322 94L284 119L245 133L224 150H360Z"/>
+        <path fill="#18436e" d="M360 100L338 110L309 116L269 150H360Z"/>
+        <path fill="none" stroke="#335e8f" stroke-width="1.6" stroke-linecap="round"
+          d="M164 40q6 -2 11 3q2 -6 8 -7M189 28q4 -1 7 2q2 -4 6 -5M212 38q3 -1 6 2q1 -3 5 -4"/>
+      </g>
+    </svg>"""
+
+KEYCAPS = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 360 150">
+      <defs>
+        <linearGradient id="blue" x2=".4" y2="1">
+          <stop stop-color="#78c5ff"/><stop offset="1" stop-color="#2777ef"/>
+        </linearGradient>
+        <linearGradient id="white" x2=".4" y2="1">
+          <stop stop-color="white"/><stop offset="1" stop-color="#eefaff"/>
+        </linearGradient>
+      </defs>
+      <circle cx="284" cy="50" r="105" fill="#5ac9bf" opacity=".12"/>
+      <circle cx="278" cy="54" r="84" fill="none" stroke="#53b9cb" opacity=".22"/>
+      <g font-size="41" font-family="sans-serif" font-weight="bold" text-anchor="middle">
+        <g transform="translate(237 19) rotate(12 39 39)">
+          <rect y="10" width="78" height="78" rx="18" fill="#1756b4"/>
+          <rect y="6" width="78" height="78" rx="18" fill="#256bd1"/>
+          <rect width="78" height="78" rx="18" fill="url(#blue)" stroke="#91d1ff"/>
+          <text x="39" y="54" fill="white">拼</text>
+        </g>
+        <g transform="translate(164 43) rotate(-12 39 39)">
+          <rect y="10" width="78" height="78" rx="18" fill="#79a8c7"/>
+          <rect y="6" width="78" height="78" rx="18" fill="#b7d6ea"/>
+          <rect width="78" height="78" rx="18" fill="url(#white)" stroke="white"/>
+          <text x="39" y="54" fill="#246bc6">客</text>
+        </g>
+      </g>
+      <path fill="#f6ad32" d="M152 24q2 12 13 13q-11 2 -13 14q-1 -12 -13 -14q12 -1 13 -13"/>
+      <path fill="#20ac92" d="M309 109q1 8 10 10q-9 1 -10 10q-1 -9 -10 -10q9 -2 10 -10"/>
+      <circle cx="215" cy="23" r="4" fill="#41bfa9"/>
+      <circle cx="137" cy="111" r="5" fill="#6faafe"/>
+    </svg>""".encode()
+
+
+def illustration(svg: bytes) -> Gtk.Picture:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg)
+    loader.close()
+    picture = Gtk.Picture.new_for_pixbuf(loader.get_pixbuf())
+    picture.set_content_fit(Gtk.ContentFit.COVER)
+    picture.set_halign(Gtk.Align.END)
+    picture.set_size_request(302, 126)
+    return picture
+
+
+def resource_ready(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def badge(text: str, color: str) -> Gtk.Widget:
+    tile = Gtk.Label(label=text, valign=Gtk.Align.CENTER)
+    tile.add_css_class("symbol-tile")
+    tile.add_css_class(color)
+    return tile
+
+
+def banner(svg: bytes) -> tuple[Gtk.Overlay, Gtk.Box]:
+    panel = Gtk.Overlay(overflow=Gtk.Overflow.HIDDEN)
+    panel.add_css_class("scenery")
+    try:
+        panel.add_overlay(illustration(svg))
+    except GLib.Error as exc:
+        print(f"ibus-setup-rime: SVG unavailable: {exc}", file=sys.stderr)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9,
+                   halign=Gtk.Align.START, valign=Gtk.Align.CENTER, margin_start=22)
+    panel.set_child(Gtk.Box(height_request=126))
+    panel.add_overlay(body)
+    panel.set_measure_overlay(body, True)
+    return panel, body
+
+
 PREFERENCES_CSS = b"""
 @define-color accent_bg_color #0675ec;
 .hk-settings .rail { background: alpha(@window_fg_color, .048); }
@@ -400,10 +496,10 @@ PREFERENCES_CSS = b"""
 .hk-settings .navigation-sidebar row { padding: 6px 9px; border-radius: 7px; }
 .hk-settings .navigation-sidebar row:selected { background: #0675ec; color: white; }
 .hk-settings .tile { border-radius: 6px; min-width: 24px; min-height: 24px; color: white; }
-.hk-settings .input { background: #728094; }
-.hk-settings .popup { background: #1385f7; }
-.hk-settings .colors { background: #a356de; }
-.hk-settings .resources { background: #22ad76; }
+.hk-settings .tile.input { background: #728094; }
+.hk-settings .tile.popup { background: #1385f7; }
+.hk-settings .tile.colors { background: #a356de; }
+.hk-settings .tile.resources { background: #22ad76; }
 .hk-settings .boxed-list { border-radius: 12px; }
 .hk-settings .sample {
     background: linear-gradient(115deg, alpha(#558eff,.23), alpha(#aa88ee,.16), alpha(#f095a6,.19));
@@ -414,6 +510,33 @@ PREFERENCES_CSS = b"""
     box-shadow: 0 4px 12px alpha(black,.15), 0 0 0 1px alpha(black,.09);
 }
 .hk-settings .sample-menu label { padding: 4px 8px; border-radius: 6px; }
+.hk-settings .scenery { border-radius: 17px; background: alpha(#549ff7,.14); }
+.hk-settings .scenery.welcome {
+    background: linear-gradient(110deg, alpha(#2ccda5,.15), alpha(#509dff,.16));
+}
+.hk-settings .scenery picture { opacity: .91; }
+.hk-settings .verse { font-size: 23px; font-weight: 700; letter-spacing: 2px; }
+.hk-settings .script-picker { padding: 3px; background: alpha(@window_fg_color,.08); border-radius: 9px; }
+.hk-settings .script-picker button { padding: 1px 16px; min-height: 27px; border-radius: 7px; }
+.hk-settings .script-picker button:checked { background: @card_bg_color; color: @window_fg_color;
+    box-shadow: 0 1px 3px alpha(black,.16); }
+.hk-settings .symbol-tile { min-width: 32px; min-height: 32px; border-radius: 9px;
+    color: white; font-size: 16px; font-weight: bold; }
+.hk-settings .azure { background: linear-gradient(#55b3ff,#1876e6); }
+.hk-settings .purple { background: linear-gradient(#b48bfa,#8058dd); }
+.hk-settings .mint { background: linear-gradient(#41cfa4,#129577); }
+.hk-settings .coral { background: linear-gradient(#ff967d,#f05666); }
+.hk-settings .amber { background: linear-gradient(#ffc451,#f78c0c); }
+.hk-settings .example { color: alpha(@window_fg_color,.65); margin-right: 10px; }
+.hk-settings .example.emoji { font-size: 18px; }
+.hk-settings .inventory { padding: 6px 10px; border-radius: 12px; }
+.hk-settings .inventory button { padding: 7px; }
+.hk-settings .inventory .count { font-size: 20px; font-weight: bold; }
+.hk-settings .setup-meter trough { background: alpha(@window_fg_color,.11); }
+.hk-settings .setup-meter progress, .hk-settings .setup-meter trough {
+    min-height: 6px; border-radius: 5px;
+}
+.hk-settings .setup-meter.success progress { background: #16aa80; }
 .hk-settings .footer { padding: 12px 20px; }
 """
 
@@ -439,12 +562,9 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._busy = False
         self._theme_settings = open_theme_settings()
 
-        self._schema_row: Adw.ActionRow | None = None
-        self._model_row: Adw.ActionRow | None = None
         self._model_widgets: dict[str, tuple[Adw.ActionRow, Gtk.Button]] = {}
-
-        self._onboarding_page = self._build_onboarding_page()
         self._general_page = self._build_general_page()
+        self._onboarding_page = self._build_onboarding_page()
         self._candidate_page = self._build_candidate_page()
         self._theme_page = self._build_theme_page()
         self._build_layout()
@@ -482,6 +602,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         brand.append(name)
         rail.append(brand)
         nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self._nav = nav
         nav.add_css_class("navigation-sidebar")
         rail.append(nav)
 
@@ -498,6 +619,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             ("colors", self._theme_page),
             ("resources", self._onboarding_page),
         ]
+        self._page_rows = {}
         for key, page in pages:
             self._stack.add_named(page, key)
             item = Gtk.Box(spacing=10)
@@ -507,15 +629,17 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             item.append(icon)
             item.append(Gtk.Label(label=page.get_title()))
             nav.append(item)
+            self._page_rows[key] = item.get_parent()
 
         def select(_nav, row):
             if row is not None:
                 key, page = pages[row.get_index()]
                 self._stack.set_visible_child_name(key)
                 title.set_title(page.get_title())
+                self._footer.set_visible(key in ("input", "popup") or self._apply.get_sensitive())
 
         nav.connect("row-selected", select)
-        nav.select_row(nav.get_row_at_index(3 if self._needs_onboarding() else 1))
+
         footer = Gtk.Box(spacing=12)
         footer.add_css_class("footer")
         self._status = Gtk.Label(xalign=0, hexpand=True, wrap=True)
@@ -526,10 +650,15 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._apply.connect("clicked", self._on_apply)
         footer.append(self._apply)
         content.add_bottom_bar(footer)
+        self._footer = footer
         self._set_dirty(False)
+        initial = "popup" if self._schemas_ready and self._models_ready else "resources"
+        nav.select_row(self._page_rows[initial])
 
     def _set_dirty(self, dirty: bool) -> None:
         self._apply.set_sensitive(dirty)
+        if not dirty and self._stack.get_visible_child_name() in ("resources", "colors"):
+            self._footer.set_visible(False)
         self._status.set_label("有未应用的输入设置" if dirty else "输入设置已保存")
 
     def _refresh_preview(self) -> None:
@@ -557,118 +686,60 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             .sample-menu .chosen {{ background: {accent}; color: white; }}
         """.encode())
 
-    def _needs_onboarding(self) -> bool:
-        rime_dir = user_rime_dir()
-        has_hakka = (rime_dir / "schemas" / "hakka.schema.yaml").is_file()
-        has_ice = (rime_dir / "schemas" / "rime_ice.schema.yaml").is_file()
-        has_models = all((rime_dir / "models" / m["filename"]).is_file() for m in PUBLIC_MODELS)
-        return not (has_hakka and has_ice and has_models)
-
-    # ------------------------------------------------------------------
-    # Page 1: 引导与资源（内置方案部署 + 公开模型下载）
-    # ------------------------------------------------------------------
     def _build_onboarding_page(self) -> Adw.PreferencesPage:
-        page = Adw.PreferencesPage()
-        page.set_title("引导")
-        page.set_icon_name("start-here-symbolic")
-
-        # Compact welcome header
-        welcome_group = Adw.PreferencesGroup()
-        header_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-        header_box.set_margin_top(4)
-        header_box.set_margin_bottom(4)
-
-        icon = Gtk.Image.new_from_icon_name("hkrime")
-        icon.set_pixel_size(56)
-        header_box.append(icon)
-
-        text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        text_box.set_valign(Gtk.Align.CENTER)
-        title_lbl = Gtk.Label(label="欢迎使用 hkrime 桌面端")
-        title_lbl.set_xalign(0)
-        title_lbl.add_css_class("title-2")
-        sub_lbl = Gtk.Label(label="内置高峰客语与雾凇拼音方案，按需下载公开版 KenLM 语法模型即可开箱使用。")
-        sub_lbl.set_xalign(0)
-        sub_lbl.set_wrap(True)
-        sub_lbl.add_css_class("dim-label")
-        text_box.append(title_lbl)
-        text_box.append(sub_lbl)
-        header_box.append(text_box)
-
-        welcome_group.add(header_box)
-        page.add(welcome_group)
-
-        # Progress bar (hidden when idle)
-        self._progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        self._progress_box.set_margin_top(2)
-        self._progress_box.set_margin_bottom(8)
-        self._progress_box.set_visible(False)
-
-        self._progress_label = Gtk.Label(label="")
-        self._progress_label.set_xalign(0)
+        page = Adw.PreferencesPage(title="引导", icon_name="start-here-symbolic")
+        group = Adw.PreferencesGroup()
+        page.add(group)
+        panel, body = banner(KEYCAPS)
+        panel.add_css_class("welcome")
+        group.add(panel)
+        self._welcome = Gtk.Label(xalign=0)
+        self._welcome.add_css_class("title-1")
+        body.append(self._welcome)
+        self._progress_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=26)
         self._progress_label.add_css_class("caption")
-        self._progress_label.add_css_class("dim-label")
-        self._progress_bar = Gtk.ProgressBar()
-        self._progress_box.append(self._progress_label)
-        self._progress_box.append(self._progress_bar)
-        welcome_group.add(self._progress_box)
+        body.append(self._progress_label)
+        self._progress_bar = Gtk.ProgressBar(width_request=190, halign=Gtk.Align.START)
+        self._progress_bar.add_css_class("setup-meter")
+        body.append(self._progress_bar)
 
-        # Group 1: Built-in schemas (hakka + rime_ice)
-        schema_group = Adw.PreferencesGroup()
-        schema_group.set_title("1. 默认方案包（内置打包）")
-        schema_group.set_description("包含「高峰客语 (hakka)」与「雾凇拼音 (rime_ice)」方案、词典及 OpenCC 滤镜，部署时保留已有用户词库。")
-        page.add(schema_group)
-
-        self._ob_schema_row = Adw.ActionRow()
-        self._ob_schema_row.set_title("高峰客语与雾凇拼音")
-        self._ob_schema_btn = Gtk.Button(label="部署内置方案")
-        self._ob_schema_btn.add_css_class("suggested-action")
-        self._ob_schema_btn.set_valign(Gtk.Align.CENTER)
+        setup = Adw.PreferencesGroup(title="输入与外观")
+        page.add(setup)
+        self._ob_schema_row, self._ob_schema_btn = self._resource_row(
+            setup, "高峰客语 · 雾凇拼音", "字", "azure")
+        self._ob_schema_btn.set_tooltip_text("安装方案、词典和 OpenCC，保留用户词库并重启 IBus")
         self._ob_schema_btn.connect("clicked", self._on_deploy_builtin_schemas)
-        self._ob_schema_row.add_suffix(self._ob_schema_btn)
-        schema_group.add(self._ob_schema_row)
-
-        # Group 2: Public KenLM models
-        model_group = Adw.PreferencesGroup()
-        model_group.set_title("2. 公开语法模型（KenLM）")
-        model_group.set_description("仅下载开源公开模型（SHA-256 校验），不含任何个人语料或私密权重。")
-        page.add(model_group)
-
-        for m in PUBLIC_MODELS:
-            row = Adw.ActionRow()
-            row.set_title(m["title"])
-            btn = Gtk.Button(label="下载")
-            btn.set_valign(Gtk.Align.CENTER)
-            btn.connect("clicked", self._on_download_single_model, m)
-            row.add_suffix(btn)
-            model_group.add(row)
-            self._model_widgets[m["filename"]] = (row, btn)
-
-        all_models_row = Adw.ActionRow()
-        all_models_row.set_title("一键下载全部公开模型")
-        all_models_row.set_subtitle("自动补齐缺失的公开 KenLM 模型并重启 IBus 生效")
-        self._ob_all_models_btn = Gtk.Button(label="全部下载")
-        self._ob_all_models_btn.add_css_class("suggested-action")
-        self._ob_all_models_btn.set_valign(Gtk.Align.CENTER)
-        self._ob_all_models_btn.connect("clicked", self._on_download_all_models)
-        all_models_row.add_suffix(self._ob_all_models_btn)
-        model_group.add(all_models_row)
-
-        # Group 3: GNOME Shell theme extension
-        ext_group = Adw.PreferencesGroup()
-        ext_group.set_title("3. GNOME 候选框美化扩展")
-        page.add(ext_group)
-
-        self._ob_ext_row = Adw.ActionRow()
-        self._ob_ext_row.set_title("hkrime-theme@hazukieq")
-        self._ob_ext_btn = Gtk.Button(label="启用扩展")
-        self._ob_ext_btn.set_valign(Gtk.Align.CENTER)
+        self._ob_ext_row, self._ob_ext_btn = self._resource_row(
+            setup, "候选窗主题", "✦", "purple")
         self._ob_ext_btn.connect("clicked", self._on_enable_extension)
-        self._ob_ext_row.add_suffix(self._ob_ext_btn)
-        ext_group.add(self._ob_ext_row)
 
+        models = Adw.PreferencesGroup(title="整句预测模型")
+        page.add(models)
+        self._ob_all_models_btn = Gtk.Button()
+        self._ob_all_models_btn.set_tooltip_text("下载完成后自动重启 IBus")
+        self._ob_all_models_btn.add_css_class("flat")
+        self._ob_all_models_btn.add_css_class("accent")
+        self._ob_all_models_btn.connect("clicked", self._on_download_all_models)
+        models.set_header_suffix(self._ob_all_models_btn)
+        for spec in PUBLIC_MODELS:
+            hakka = spec["filename"] == "hakka.klm"
+            row, button = self._resource_row(
+                models, spec["title"], "客" if hakka else "中", "mint" if hakka else "coral")
+            button.set_tooltip_text(f"{spec['filename']} · 下载后校验 SHA-256 并重启 IBus")
+            button.connect("clicked", self._on_download_single_model, spec)
+            self._model_widgets[spec["filename"]] = (row, button)
         self._refresh_onboarding_status()
         return page
+
+    @staticmethod
+    def _resource_row(group, title, symbol, color):
+        row = Adw.ActionRow(title=title)
+        row.add_prefix(badge(symbol, color))
+        button = Gtk.Button(valign=Gtk.Align.CENTER)
+        row.add_suffix(button)
+        row.set_activatable_widget(button)
+        group.add(row)
+        return row, button
 
     def _set_onboarding_busy(self, busy: bool, text: str = "", fraction: float | None = None) -> None:
         self._busy = busy
@@ -676,8 +747,10 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._ob_all_models_btn.set_sensitive(not busy)
         for _row, btn in self._model_widgets.values():
             btn.set_sensitive(not busy)
-        self._progress_box.set_visible(busy)
+        self._ob_ext_btn.set_sensitive(not busy)
         if busy:
+            self._welcome.set_label("正在安装")
+            self._progress_bar.remove_css_class("success")
             self._progress_label.set_label(text)
             if fraction is None:
                 self._progress_bar.pulse()
@@ -686,54 +759,53 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _refresh_onboarding_status(self) -> None:
         rime_dir = user_rime_dir()
-        has_hakka = (rime_dir / "schemas" / "hakka.schema.yaml").is_file()
-        has_ice = (rime_dir / "schemas" / "rime_ice.schema.yaml").is_file()
-        local_bundle = find_builtin_schema_bundle()
-        src_hint = "本地内置包可用" if local_bundle else "将从 GitHub Release 拉取"
-
-        if has_hakka and has_ice:
-            self._ob_schema_row.set_subtitle(f"已就绪 · hakka、rime_ice 已部署至 {rime_dir}")
+        installed = [resource_ready(rime_dir / "schemas" / f"{name}.schema.yaml")
+                     for name in ("hakka", "rime_ice")]
+        self._schemas_ready = all(installed)
+        source = "本地安装包" if find_builtin_schema_bundle() else "从 GitHub 下载"
+        if self._schemas_ready:
+            self._ob_schema_row.set_subtitle("已安装")
             self._ob_schema_btn.set_label("重新部署")
             self._ob_schema_btn.remove_css_class("suggested-action")
         else:
-            missing = [s for s, ok in [("hakka", has_hakka), ("rime_ice", has_ice)] if not ok]
-            self._ob_schema_row.set_subtitle(f"待部署（缺少 {', '.join(missing)}）· {src_hint}")
-            self._ob_schema_btn.set_label("部署内置方案")
+            missing = "缺少雾凇拼音" if installed[0] else "缺少高峰客语"
+            self._ob_schema_row.set_subtitle(f"{missing} · {source}" if any(installed) else source)
+            self._ob_schema_btn.set_label("安装方案")
             self._ob_schema_btn.add_css_class("suggested-action")
 
-        all_models_ok = True
-        for m in PUBLIC_MODELS:
-            row, btn = self._model_widgets[m["filename"]]
-            target = rime_dir / "models" / m["filename"]
-            if target.is_file() and target.stat().st_size > 0:
-                size_mb = target.stat().st_size / (1024 * 1024)
-                row.set_subtitle(f"已就绪 · {size_mb:.1f} MB（{m['subtitle']}）")
-                btn.set_label("重新下载")
+        ready = 0
+        for spec in PUBLIC_MODELS:
+            row, button = self._model_widgets[spec["filename"]]
+            target = rime_dir / "models" / spec["filename"]
+            if resource_ready(target):
+                ready += 1
+                row.set_subtitle(f"已安装 · {target.stat().st_size / (1024 * 1024):.1f} MB")
+                button.set_label("重新下载")
             else:
-                all_models_ok = False
-                row.set_subtitle(f"未下载 · {m['subtitle']}")
-                btn.set_label("下载")
-        self._ob_all_models_btn.set_label("重新下载全部" if all_models_ok else "全部下载")
-        if all_models_ok:
-            self._ob_all_models_btn.remove_css_class("suggested-action")
-        else:
-            self._ob_all_models_btn.add_css_class("suggested-action")
+                row.set_subtitle("约 " + spec["size"])
+                button.set_label("下载")
+        self._models_ready = ready == len(PUBLIC_MODELS)
+        self._ob_all_models_btn.set_label(
+            "全部重新下载" if self._models_ready else ("补齐模型" if ready else "全部下载"))
 
-        ext_state = get_gnome_extension_state()
-        self._extension_active = ext_state == "active"
-        if ext_state == "active":
-            self._ob_ext_row.set_subtitle("已启用 · 可前往「主题」页实时切换 8 套内置配色")
-            self._ob_ext_btn.set_label("已启用")
-            self._ob_ext_btn.set_sensitive(False)
-        elif ext_state == "installed":
-            self._ob_ext_row.set_subtitle("已安装未启用 · 点击右侧按钮开启 macOS 风格候选框主题")
-            self._ob_ext_btn.set_label("启用扩展")
-            self._ob_ext_btn.set_sensitive(True)
+        self._extension_state = get_gnome_extension_state()
+        self._extension_active = self._extension_state == "active"
+        status, action = {
+            "active": ("已启用 · GNOME", "选主题"),
+            "installed": ("GNOME 扩展未启用", "启用"),
+            "missing": ("未检测到 GNOME 扩展", "刷新"),
+        }[self._extension_state]
+        self._ob_ext_row.set_subtitle(status)
+        self._ob_ext_btn.set_label(action)
+        done = int(self._schemas_ready) + int(self._extension_active) + ready
+        total = 2 + len(PUBLIC_MODELS)
+        self._welcome.set_label("一切就绪" if done == total else "设置 hkrime")
+        self._progress_label.set_label(f"已完成 {done} / {total} 项")
+        self._progress_bar.set_fraction(done / total)
+        if done == total:
+            self._progress_bar.add_css_class("success")
         else:
-            self._ob_ext_row.set_subtitle("未检测到扩展 · 首次安装 .deb 后注销重登 GNOME 即可自动识别")
-            self._ob_ext_btn.set_label("刷新状态")
-            self._ob_ext_btn.set_sensitive(True)
-
+            self._progress_bar.remove_css_class("success")
         self._refresh_general_info()
 
     def _on_deploy_builtin_schemas(self, _btn: Gtk.Button) -> None:
@@ -765,7 +837,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                 GLib.idle_add(self._set_onboarding_busy, True, "正在解压方案、词典与 OpenCC 资源…", 0.9)
                 extract_schema_bundle(bundle, user_rime_dir())
                 subprocess.Popen(["ibus", "restart"])
-                GLib.idle_add(self._finish_task, True, "已部署高峰客语与雾凇拼音并重启 IBus")
+                GLib.idle_add(self._finish_task, True, "方案已安装，正在重启 IBus")
             except Exception as exc:
                 GLib.idle_add(self._finish_task, False, f"部署方案失败：{exc}")
             finally:
@@ -783,7 +855,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         if self._busy:
             return
         rime_dir = user_rime_dir()
-        missing = [m for m in PUBLIC_MODELS if not (rime_dir / "models" / m["filename"]).is_file()]
+        missing = [m for m in PUBLIC_MODELS if not resource_ready(rime_dir / "models" / m["filename"])]
         self._download_models(missing if missing else list(PUBLIC_MODELS))
 
     def _download_models(self, specs: list[dict]) -> None:
@@ -796,21 +868,16 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                     fname = m["filename"]
                     dest = user_rime_dir() / "models" / fname
 
-                    def on_prog(done: int, total: int, f=fname, i=idx) -> None:
-                        frac = (done / total) if total > 0 else None
-                        mb = done / (1024 * 1024)
-                        msg = (
-                            f"[{i}/{total_count}] 正在下载 {f}：{mb:.1f} / {total / (1024 * 1024):.1f} MB"
-                            if total > 0
-                            else f"[{i}/{total_count}] 正在下载 {f}：{mb:.1f} MB"
-                        )
+                    def on_prog(done: int, total: int, name=m["title"], i=idx) -> None:
+                        frac = ((i - 1) + done / total) / total_count if total > 0 else None
+                        size = f"{done / (1024 * 1024):.1f} MB"
+                        msg = f"{i}/{total_count} · {name} · {size}"
                         GLib.idle_add(self._set_onboarding_busy, True, msg, frac)
 
                     download_file_verified(m["url"], dest, m.get("sha256"), on_prog)
 
                 subprocess.Popen(["ibus", "restart"])
-                names = "、".join(m["filename"] for m in specs)
-                GLib.idle_add(self._finish_task, True, f"模型下载并校验完成（{names}），已重启 IBus")
+                GLib.idle_add(self._finish_task, True, "模型已校验，正在重启 IBus")
             except Exception as exc:
                 GLib.idle_add(self._finish_task, False, f"模型下载失败：{exc}")
 
@@ -822,6 +889,14 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self.add_toast(Adw.Toast.new(message))
 
     def _on_enable_extension(self, _btn: Gtk.Button) -> None:
+        if self._extension_active:
+            self._nav.select_row(self._page_rows["colors"])
+            return
+        if self._extension_state == "missing":
+            self._refresh_onboarding_status()
+            if self._extension_state == "missing":
+                self.add_toast(Adw.Toast.new("未找到扩展，安装后请重新登录 GNOME"))
+            return
         disable_ibus_tweaker_ms_theme()
         subprocess.run(
             ["gnome-extensions", "enable", EXT_UUID],
@@ -837,51 +912,86 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         else:
             self.add_toast(Adw.Toast.new("若刚安装 .deb，请注销重登 GNOME 后自动生效"))
 
-    # ------------------------------------------------------------------
-    # Page 2: 常规（引擎滤镜、候选栏排版、维护）
-    # ------------------------------------------------------------------
     def _build_general_page(self) -> Adw.PreferencesPage:
-        main_page = Adw.PreferencesPage()
-        main_page.set_title("常规")
-        main_page.set_icon_name("preferences-desktop-keyboard-symbolic")
+        page = Adw.PreferencesPage(title="常规", icon_name="preferences-desktop-keyboard-symbolic")
+        output = Adw.PreferencesGroup()
+        page.add(output)
+        panel, body = banner(LANDSCAPE)
+        output.add(panel)
+        caption = Gtk.Label(label="输出字形", xalign=0)
+        caption.add_css_class("caption-heading")
+        body.append(caption)
+        sample = Gtk.Label(xalign=0)
+        sample.add_css_class("verse")
+        body.append(sample)
+        picker = Gtk.Box(spacing=2, halign=Gtk.Align.START)
+        picker.add_css_class("script-picker")
+        body.append(picker)
+        simplified = Gtk.ToggleButton(label="简体")
+        traditional = Gtk.ToggleButton(label="繁體", group=simplified)
+        for button in (simplified, traditional):
+            button.add_css_class("flat")
+            picker.append(button)
 
-        # Group 1: 引擎与滤镜（hkrime 定制）
-        filter_group = Adw.PreferencesGroup()
-        filter_group.set_title("引擎与滤镜")
-        filter_group.set_description("修改后点击底部「应用并重启 IBus」生效")
-        main_page.add(filter_group)
+        def choose(button):
+            active = button.get_active()
+            sample.set_label("山間雲起時" if active else "山间云起时")
+            self._set_key("hkrime/traditional", active)
 
-        self._add_switch(filter_group, "繁体输出", "通过 OpenCC 将输出转换为繁体中文", "hkrime/traditional", False)
-        self._add_switch(filter_group, "Emoji 联想", "在候选中附带匹配的彩色 Emoji 表情", "hkrime/emoji", True)
-        self._add_switch(filter_group, "颜文字联想", "在候选中附带匹配的颜文字", "hkrime/ywz", True)
-        self._add_switch(filter_group, "自定义短语", "启用 custom_phrase.txt 固定短语直出", "hkrime/custom_phrase", True)
-        self._add_switch(filter_group, "KenLM 语法模型", "使用 .klm 语法模型优化整句解码排序", "hkrime/grammar", True)
+        initial = read_bool(self._patch, "hkrime/traditional", False)
+        (traditional if initial else simplified).set_active(True)
+        sample.set_label("山間雲起時" if initial else "山间云起时")
+        traditional.connect("toggled", choose)
 
-        # Group 3: 模型状态与维护操作
-        info_group = Adw.PreferencesGroup()
-        info_group.set_title("模型与维护")
-        main_page.add(info_group)
+        group = Adw.PreferencesGroup(title="输入辅助")
+        page.add(group)
+        features = [
+            ("Emoji 联想", "emoji", "☺", "amber", "😊  🎉", "在候选中显示匹配的表情符号"),
+            ("颜文字联想", "ywz", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
+            ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.txt", "按自定义编码输入固定短语"),
+            ("整句预测", "grammar", "句", "purple", "KenLM", "使用语法模型优化整句候选排序"),
+        ]
+        for title, key, symbol, color, example, hint in features:
+            row = Adw.ActionRow(title=title)
+            group.add(row)
+            row.set_tooltip_text(hint)
+            row.add_prefix(badge(symbol, color))
+            demo = Gtk.Label(label=example)
+            demo.add_css_class("example")
+            if key == "emoji":
+                demo.add_css_class("emoji")
+            row.add_suffix(demo)
+            key = "hkrime/" + key
+            switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=read_bool(self._patch, key, True))
+            switch.connect("notify::active", lambda sw, _p, k=key: self._set_key(k, sw.get_active()))
+            row.add_suffix(switch)
+            row.set_activatable_widget(switch)
 
-        self._schema_row = Adw.ActionRow()
-        self._schema_row.set_title("已安装 v2 方案")
-        info_group.add(self._schema_row)
-
-        self._model_row = Adw.ActionRow()
-        self._model_row.set_title("已安装模型")
-        info_group.add(self._model_row)
-        self._refresh_general_info()
-
-        open_row = Adw.ActionRow()
-        open_row.set_title("配置目录")
-        open_row.set_subtitle(str(user_rime_dir()))
-        open_btn = Gtk.Button(label="打开文件夹")
-        open_btn.set_valign(Gtk.Align.CENTER)
-        open_btn.connect("clicked", self._on_open_dir)
-        open_row.add_suffix(open_btn)
-        open_row.set_activatable_widget(open_btn)
-        info_group.add(open_row)
-
-        return main_page
+        storage = Adw.PreferencesGroup(title="本地资源")
+        page.add(storage)
+        inventory = Gtk.Box(spacing=10)
+        inventory.add_css_class("card")
+        inventory.add_css_class("inventory")
+        storage.add(inventory)
+        self._counts = []
+        for title in ("输入方案", "模型"):
+            button = Gtk.MenuButton(has_frame=False, hexpand=True)
+            line = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+            count = Gtk.Label()
+            count.add_css_class("count")
+            line.append(count)
+            line.append(Gtk.Label(label=title))
+            line.append(Gtk.Image(icon_name="pan-down-symbolic"))
+            button.set_child(line)
+            inventory.append(button)
+            self._counts.append((button, count))
+            inventory.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        folder = Gtk.Button(hexpand=True, tooltip_text=str(user_rime_dir()))
+        folder.add_css_class("flat")
+        folder.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="配置目录"))
+        folder.connect("clicked", self._on_open_dir)
+        inventory.append(folder)
+        return page
 
     def _build_candidate_page(self) -> Adw.PreferencesPage:
         page = Adw.PreferencesPage(title="候选窗", icon_name="view-list-symbolic")
@@ -919,20 +1029,21 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _refresh_general_info(self) -> None:
         rime_dir = user_rime_dir()
-        if self._schema_row is not None:
-            schemas = (
-                sorted(p.stem.replace(".schema", "") for p in (rime_dir / "schemas").glob("*.schema.yaml"))
-                if (rime_dir / "schemas").is_dir()
-                else []
-            )
-            self._schema_row.set_subtitle(", ".join(schemas) if schemas else "未检测到方案，请先在「引导」页部署")
-        if self._model_row is not None:
-            models = (
-                sorted(p.name for p in (rime_dir / "models").iterdir() if p.is_file() and not p.name.endswith(".part"))
-                if (rime_dir / "models").is_dir()
-                else []
-            )
-            self._model_row.set_subtitle(", ".join(models) if models else "未检测到模型，可在「引导」页下载公开模型")
+        schemas = sorted(p.name.removesuffix(".schema.yaml")
+                         for p in (rime_dir / "schemas").glob("*.schema.yaml") if resource_ready(p))
+        models = sorted(p.name for p in (rime_dir / "models").glob("*")
+                        if not p.name.endswith(".part") and resource_ready(p))
+        for (button, count), names in zip(self._counts, (schemas, models)):
+            count.set_label(str(len(names)))
+            popover = Gtk.Popover()
+            details = Gtk.Label(label="\n".join(names) or "暂无资源，请前往「引导」安装",
+                                xalign=0, selectable=True, margin_start=10, margin_end=10,
+                                margin_top=6, margin_bottom=6)
+            scroll = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=240,
+                                        propagate_natural_width=True, max_content_width=320)
+            scroll.set_child(details)
+            popover.set_child(scroll)
+            button.set_popover(popover)
 
     # ------------------------------------------------------------------
     # Page 3: 主题（移植自 Android hkrime ThemeTokens）

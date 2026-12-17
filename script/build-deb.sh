@@ -60,7 +60,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: ibus, libibus-1.0-5, libnotify4, libgoogle-glog0v6t64 | libgoogle-glog0v6, libyaml-cpp0.8, libmarisa0, libopencc1.1, libboost-regex1.74.0, python3, python3-gi, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1
+Depends: ibus, libibus-1.0-5, libgoogle-glog0v6t64 | libgoogle-glog0v6, libyaml-cpp0.8, libmarisa0, libopencc1.1, libboost-regex1.74.0, python3, python3-gi, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1
 Conflicts: ibus-rime
 Replaces: ibus-rime
 Provides: ibus-rime
