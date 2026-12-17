@@ -16,7 +16,7 @@ import yaml
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 
 EXT_UUID = "hkrime-theme@hazukieq"
@@ -308,6 +308,7 @@ def get_gnome_extension_state() -> str:
         out = subprocess.check_output(
             ["gnome-extensions", "info", EXT_UUID],
             text=True,
+            env={**os.environ, "LC_ALL": "C"},
             stderr=subprocess.DEVNULL,
         )
         for line in out.splitlines():
@@ -348,6 +349,16 @@ HKRIME_THEMES = [
 ]
 
 
+DARK_PALETTES = {
+    "classic": ("#222a28", "#6ec4a9"),
+    "sakura": ("#2c2124", "#d36186"),
+    "matcha": ("#232a25", "#74be8b"),
+    "classic_blue": ("#20252c", "#4c8fe6"),
+    "github": ("#202c24", "#5ed480"),
+    "md3": ("#22262a", "#7294c0"),
+}
+
+
 def make_swatch(bar_hex: str, border_hex: str, accent_hex: str) -> Gtk.Widget:
     box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
     box.set_valign(Gtk.Align.CENTER)
@@ -382,17 +393,49 @@ def make_swatch(bar_hex: str, border_hex: str, accent_hex: str) -> Gtk.Widget:
     return box
 
 
-class RimePreferencesWindow(Adw.PreferencesWindow):
+PREFERENCES_CSS = b"""
+@define-color accent_bg_color #0675ec;
+.hk-settings .rail { background: alpha(@window_fg_color, .048); }
+.hk-settings .navigation-sidebar { background: transparent; padding: 10px; }
+.hk-settings .navigation-sidebar row { padding: 6px 9px; border-radius: 7px; }
+.hk-settings .navigation-sidebar row:selected { background: #0675ec; color: white; }
+.hk-settings .tile { border-radius: 6px; min-width: 24px; min-height: 24px; color: white; }
+.hk-settings .input { background: #728094; }
+.hk-settings .popup { background: #1385f7; }
+.hk-settings .colors { background: #a356de; }
+.hk-settings .resources { background: #22ad76; }
+.hk-settings .boxed-list { border-radius: 12px; }
+.hk-settings .sample {
+    background: linear-gradient(115deg, alpha(#558eff,.23), alpha(#aa88ee,.16), alpha(#f095a6,.19));
+    padding: 16px; border-radius: 13px;
+}
+.hk-settings .sample-menu {
+    padding: 5px; border-radius: 11px;
+    box-shadow: 0 4px 12px alpha(black,.15), 0 0 0 1px alpha(black,.09);
+}
+.hk-settings .sample-menu label { padding: 4px 8px; border-radius: 6px; }
+.hk-settings .footer { padding: 12px 20px; }
+"""
+
+
+class RimePreferencesWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app)
         self.set_title("hkrime 输入法首选项")
-        self.set_default_size(600, 700)
-        self.set_search_enabled(False)
+        self.set_default_size(860, 690)
+        self.add_css_class("hk-settings")
+        self._overlay = Adw.ToastOverlay()
+        self.set_content(self._overlay)
+        self._stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                                transition_duration=130, vexpand=True)
+        self._sample_css = Gtk.CssProvider()
+        display = self.get_display()
+        Gtk.StyleContext.add_provider_for_display(
+            display, self._sample_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
         self._patch = load_patch()
         self._page_size = load_page_size(5)
         self._page_size_dirty = False
-        self._dirty = False
         self._busy = False
         self._theme_settings = open_theme_settings()
 
@@ -402,13 +445,117 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
 
         self._onboarding_page = self._build_onboarding_page()
         self._general_page = self._build_general_page()
+        self._candidate_page = self._build_candidate_page()
         self._theme_page = self._build_theme_page()
+        self._build_layout()
+        self._refresh_preview()
+        manager = Adw.StyleManager.get_default()
+        handler = manager.connect("notify::dark", lambda *_: self._refresh_preview())
 
-        # Auto-focus onboarding page on first run when schemas or models are not ready yet
-        if self._needs_onboarding():
-            self.set_visible_page(self._onboarding_page)
-        else:
-            self.set_visible_page(self._general_page)
+        def cleanup(_window):
+            manager.disconnect(handler)
+            Gtk.StyleContext.remove_provider_for_display(display, self._sample_css)
+
+        self.connect("destroy", cleanup)
+
+    def add_toast(self, toast: Adw.Toast) -> None:
+        self._overlay.add_toast(toast)
+
+    def _build_layout(self) -> None:
+        root = Gtk.Box()
+        self._overlay.set_child(root)
+        rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=194)
+        rail.add_css_class("rail")
+        root.append(rail)
+        root.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
+        header.set_decoration_layout("close,minimize,maximize:")
+        header.set_show_start_title_buttons(True)
+        header.set_title_widget(Gtk.Box())
+        header.add_css_class("flat")
+        rail.append(header)
+
+        brand = Gtk.Box(spacing=10, margin_start=18, margin_top=6, margin_bottom=12)
+        brand.append(Gtk.Image(icon_name="hkrime", pixel_size=38))
+        name = Gtk.Label(label="hkrime")
+        name.add_css_class("title-2")
+        brand.append(name)
+        rail.append(brand)
+        nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        nav.add_css_class("navigation-sidebar")
+        rail.append(nav)
+
+        content = Adw.ToolbarView(hexpand=True)
+        root.append(content)
+        bar = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        title = Adw.WindowTitle()
+        bar.set_title_widget(title)
+        content.add_top_bar(bar)
+        content.set_content(self._stack)
+        pages = [
+            ("input", self._general_page),
+            ("popup", self._candidate_page),
+            ("colors", self._theme_page),
+            ("resources", self._onboarding_page),
+        ]
+        for key, page in pages:
+            self._stack.add_named(page, key)
+            item = Gtk.Box(spacing=10)
+            icon = Gtk.Image(icon_name=page.get_icon_name(), pixel_size=16, valign=Gtk.Align.CENTER)
+            icon.add_css_class("tile")
+            icon.add_css_class(key)
+            item.append(icon)
+            item.append(Gtk.Label(label=page.get_title()))
+            nav.append(item)
+
+        def select(_nav, row):
+            if row is not None:
+                key, page = pages[row.get_index()]
+                self._stack.set_visible_child_name(key)
+                title.set_title(page.get_title())
+
+        nav.connect("row-selected", select)
+        nav.select_row(nav.get_row_at_index(3 if self._needs_onboarding() else 1))
+        footer = Gtk.Box(spacing=12)
+        footer.add_css_class("footer")
+        self._status = Gtk.Label(xalign=0, hexpand=True, wrap=True)
+        self._status.add_css_class("dim-label")
+        footer.append(self._status)
+        self._apply = Gtk.Button(label="应用并重启 IBus", sensitive=False)
+        self._apply.add_css_class("suggested-action")
+        self._apply.connect("clicked", self._on_apply)
+        footer.append(self._apply)
+        content.add_bottom_bar(footer)
+        self._set_dirty(False)
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self._apply.set_sensitive(dirty)
+        self._status.set_label("有未应用的输入设置" if dirty else "输入设置已保存")
+
+    def _refresh_preview(self) -> None:
+        horizontal = self._horizontal.get_active()
+        menu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if horizontal
+                       else Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.CENTER)
+        menu.add_css_class("sample-menu")
+        menu.set_margin_top(6)
+        menu.set_margin_bottom(10)
+        for index, word in enumerate("你拟尼呢泥妮逆倪腻匿"[:self._page_size]):
+            label = Gtk.Label(label=f"{(index + 1) % 10}  {word}", xalign=0)
+            if index == 0:
+                label.add_css_class("chosen")
+            menu.append(label)
+        self._preview.set_child(menu)
+        theme = next((t for t in HKRIME_THEMES if t[0] == self._theme_id), HKRIME_THEMES[0])
+        dark = self._theme_id == "dark" or self._mode == "dark" or (
+            self._mode == "auto" and Adw.StyleManager.get_default().get_dark())
+        bg, fg, accent = theme[3], "#20232a", theme[5]
+        if dark:
+            fg = "#ffffff"
+            bg, accent = DARK_PALETTES.get(self._theme_id, ("#232328", "#0a84ff"))
+        self._sample_css.load_from_data(f"""
+            .sample-menu {{ background: {bg}; color: {fg}; }}
+            .sample-menu .chosen {{ background: {accent}; color: white; }}
+        """.encode())
 
     def _needs_onboarding(self) -> bool:
         rime_dir = user_rime_dir()
@@ -424,7 +571,6 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         page = Adw.PreferencesPage()
         page.set_title("引导")
         page.set_icon_name("start-here-symbolic")
-        self.add(page)
 
         # Compact welcome header
         welcome_group = Adw.PreferencesGroup()
@@ -474,7 +620,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         page.add(schema_group)
 
         self._ob_schema_row = Adw.ActionRow()
-        self._ob_schema_row.set_title("高峰客语 & 雾凇拼音")
+        self._ob_schema_row.set_title("高峰客语与雾凇拼音")
         self._ob_schema_btn = Gtk.Button(label="部署内置方案")
         self._ob_schema_btn.add_css_class("suggested-action")
         self._ob_schema_btn.set_valign(Gtk.Align.CENTER)
@@ -574,6 +720,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
             self._ob_all_models_btn.add_css_class("suggested-action")
 
         ext_state = get_gnome_extension_state()
+        self._extension_active = ext_state == "active"
         if ext_state == "active":
             self._ob_ext_row.set_subtitle("已启用 · 可前往「主题」页实时切换 8 套内置配色")
             self._ob_ext_btn.set_label("已启用")
@@ -683,8 +830,9 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
             stderr=subprocess.DEVNULL,
         )
         self._theme_settings = open_theme_settings()
+        self._mode_row.set_sensitive(self._theme_settings is not None)
         self._refresh_onboarding_status()
-        if get_gnome_extension_state() == "active":
+        if self._extension_active:
             self.add_toast(Adw.Toast.new("已启用 hkrime 候选框主题扩展"))
         else:
             self.add_toast(Adw.Toast.new("若刚安装 .deb，请注销重登 GNOME 后自动生效"))
@@ -696,7 +844,6 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         main_page = Adw.PreferencesPage()
         main_page.set_title("常规")
         main_page.set_icon_name("preferences-desktop-keyboard-symbolic")
-        self.add(main_page)
 
         # Group 1: 引擎与滤镜（hkrime 定制）
         filter_group = Adw.PreferencesGroup()
@@ -710,23 +857,6 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         self._add_switch(filter_group, "自定义短语", "启用 custom_phrase.txt 固定短语直出", "hkrime/custom_phrase", True)
         self._add_switch(filter_group, "KenLM 语法模型", "使用 .klm 语法模型优化整句解码排序", "hkrime/grammar", True)
 
-        # Group 2: 候选栏排版
-        style_group = Adw.PreferencesGroup()
-        style_group.set_title("候选栏与输入")
-        main_page.add(style_group)
-
-        page_row = Adw.SpinRow.new_with_range(3, 10, 1)
-        page_row.set_title("每页候选词数量")
-        page_row.set_subtitle("设置候选栏单页显示的候选词个数（3–10）")
-        page_row.set_value(self._page_size)
-        page_row.connect("notify::value", self._on_page_size_changed)
-        style_group.add(page_row)
-
-        self._add_switch(style_group, "候选栏横排显示", "开启为横向排列，关闭为纵向排列", "style/horizontal", False)
-        self._add_switch(style_group, "行内嵌入编码", "在输入框光标处直接预览当前编码或候选", "style/inline_preedit", True)
-        self._add_combo(style_group, "行内嵌入样式", "style/preedit_style", PREEDIT_STYLES, "composition")
-        self._add_combo(style_group, "编辑光标样式", "style/cursor_type", CURSOR_TYPES, "insert")
-
         # Group 3: 模型状态与维护操作
         info_group = Adw.PreferencesGroup()
         info_group.set_title("模型与维护")
@@ -737,7 +867,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         info_group.add(self._schema_row)
 
         self._model_row = Adw.ActionRow()
-        self._model_row.set_title("已加载语法与神经模型")
+        self._model_row.set_title("已安装模型")
         info_group.add(self._model_row)
         self._refresh_general_info()
 
@@ -751,18 +881,41 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         open_row.set_activatable_widget(open_btn)
         info_group.add(open_row)
 
-        apply_row = Adw.ActionRow()
-        apply_row.set_title("保存并应用")
-        apply_row.set_subtitle("写入 ibus_rime.custom.yaml 并重启 IBus 使引擎配置生效")
-        apply_btn = Gtk.Button(label="应用并重启 IBus")
-        apply_btn.add_css_class("suggested-action")
-        apply_btn.set_valign(Gtk.Align.CENTER)
-        apply_btn.connect("clicked", self._on_apply)
-        apply_row.add_suffix(apply_btn)
-        apply_row.set_activatable_widget(apply_btn)
-        info_group.add(apply_row)
-
         return main_page
+
+    def _build_candidate_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage(title="候选窗", icon_name="view-list-symbolic")
+        sample = Adw.PreferencesGroup(title="排列预览")
+        self._preview = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                           vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                           propagate_natural_height=True)
+        self._preview.add_css_class("sample")
+        sample.add(self._preview)
+        page.add(sample)
+
+        style_group = Adw.PreferencesGroup()
+        style_group.set_title("显示方式")
+        style_group.set_description("候选窗跟随输入光标，离开输入框时取消未上屏的输入。")
+        page.add(style_group)
+
+        page_row = Adw.SpinRow.new_with_range(3, 10, 1)
+        page_row.set_title("每页候选词数量")
+        page_row.set_subtitle("设置候选栏单页显示的候选词个数（3–10）")
+        page_row.set_value(self._page_size)
+        page_row.connect("notify::value", self._on_page_size_changed)
+        style_group.add(page_row)
+
+        self._horizontal = self._add_switch(
+            style_group, "横向排列", "关闭后每行显示一个候选词", "style/horizontal", True)
+        style_group = Adw.PreferencesGroup(title="行内预编辑")
+        page.add(style_group)
+        inline = self._add_switch(style_group, "行内嵌入编码", "在输入框光标处直接预览当前编码或候选", "style/inline_preedit", True)
+        style = self._add_combo(style_group, "行内嵌入样式", "style/preedit_style", PREEDIT_STYLES, "preview")
+        cursor = self._add_combo(style_group, "编辑光标样式", "style/cursor_type", CURSOR_TYPES, "select")
+
+        for row in (style, cursor):
+            inline.bind_property("active", row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        return page
 
     def _refresh_general_info(self) -> None:
         rime_dir = user_rime_dir()
@@ -788,25 +941,26 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         theme_page = Adw.PreferencesPage()
         theme_page.set_title("主题")
         theme_page.set_icon_name("preferences-desktop-appearance-symbolic")
-        self.add(theme_page)
 
         mode_group = Adw.PreferencesGroup()
         mode_group.set_title("外观策略")
         if self._theme_settings is not None:
-            mode_group.set_description("移植自 Android hkrime ThemeTokens，点击主题即刻实时生效")
+            mode_group.set_description("启用 GNOME 扩展后，切换主题会立即更新候选窗。")
         else:
             mode_group.set_description("未检测到 hkrime-theme@hazukieq GNOME 扩展，仅同步行内预编辑高亮色")
         theme_page.add(mode_group)
 
         cur_mode = self._theme_settings.get_string("color-mode") if self._theme_settings else "auto"
+        self._mode = cur_mode
         mode_row = Adw.ComboRow()
         mode_row.set_title("浅/深色模式")
-        mode_row.set_subtitle("深色模式下自动按 HSL 算法派生对应色温的暗夜色板")
+        mode_row.set_subtitle("仅影响候选窗，苹果深色主题始终使用深色")
         mode_row.set_model(Gtk.StringList.new([label for _, label in COLOR_MODES]))
         mode_idx = next((i for i, (k, _) in enumerate(COLOR_MODES) if k == cur_mode), 0)
         mode_row.set_selected(mode_idx)
         mode_row.set_sensitive(self._theme_settings is not None)
         mode_row.connect("notify::selected", self._on_color_mode_changed)
+        self._mode_row = mode_row
         mode_group.add(mode_row)
 
         palette_group = Adw.PreferencesGroup()
@@ -821,6 +975,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         if not cur_theme:
             cur_theme = "system"
 
+        self._theme_id = cur_theme
         first_radio: Gtk.CheckButton | None = None
         for theme_id, name, subtitle, bar_hex, border_hex, accent_hex in HKRIME_THEMES:
             row = Adw.ActionRow()
@@ -850,6 +1005,8 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
         idx = row.get_selected()
         if 0 <= idx < len(COLOR_MODES):
             mode_id, mode_label = COLOR_MODES[idx]
+            self._mode = mode_id
+            self._refresh_preview()
             self._theme_settings.set_string("color-mode", mode_id)
             self.add_toast(Adw.Toast.new(f"已切换外观模式：{mode_label}"))
 
@@ -861,20 +1018,26 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
                 disable_ibus_tweaker_ms_theme()
             self._theme_settings.set_string("theme-id", theme_id)
 
+        self._theme_id = theme_id
+        self._refresh_preview()
+        # Theme changes are immediate. Keep pending input settings in memory.
+        saved = load_patch()
         if theme_id == "system":
+            saved.pop("style/color_scheme", None)
             self._patch.pop("style/color_scheme", None)
         else:
+            saved["style/color_scheme"] = theme_id
             self._patch["style/color_scheme"] = theme_id
         try:
-            save_patch(self._patch)
+            save_patch(saved)
         except Exception as exc:
             self.add_toast(Adw.Toast.new(f"写入配置失败：{exc}"))
             return
 
-        if self._theme_settings is not None:
-            self.add_toast(Adw.Toast.new(f"已实时切换候选框主题：{name}"))
+        if self._theme_settings is not None and self._extension_active:
+            self.add_toast(Adw.Toast.new(f"已切换候选窗主题：{name}"))
         else:
-            self.add_toast(Adw.Toast.new(f"已保存行内高亮配色：{name}"))
+            self.add_toast(Adw.Toast.new(f"已保存配色：{name}"))
 
     def _add_switch(
         self,
@@ -916,7 +1079,7 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
                     self._patch.pop(key, None)
                 else:
                     self._patch[key] = val
-                self._dirty = True
+                self._set_dirty(True)
 
         row.connect("notify::selected", on_changed)
         group.add(row)
@@ -924,12 +1087,15 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
 
     def _set_key(self, key: str, value: object) -> None:
         self._patch[key] = value
-        self._dirty = True
+        if key == "style/horizontal":
+            self._refresh_preview()
+        self._set_dirty(True)
 
     def _on_page_size_changed(self, row: Adw.SpinRow, _p) -> None:
         self._page_size = int(row.get_value())
+        self._refresh_preview()
         self._page_size_dirty = True
-        self._dirty = True
+        self._set_dirty(True)
 
     def _on_open_dir(self, _btn: Gtk.Button) -> None:
         rime_dir = user_rime_dir()
@@ -942,10 +1108,10 @@ class RimePreferencesWindow(Adw.PreferencesWindow):
             if self._page_size_dirty:
                 save_page_size(self._page_size)
                 self._page_size_dirty = False
-            self._dirty = False
             disable_ibus_tweaker_orientation_lock()
             subprocess.Popen(["ibus", "restart"])
-            self.add_toast(Adw.Toast.new("已保存配置并重启 IBus"))
+            self._set_dirty(False)
+            self.add_toast(Adw.Toast.new("已保存配置，正在重启 IBus"))
         except Exception as exc:
             self.add_toast(Adw.Toast.new(f"保存失败：{exc}"))
 
@@ -956,6 +1122,13 @@ class RimeSetupApp(Adw.Application):
             application_id="im.rime.IBusRimeSetup",
             flags=Gio.ApplicationFlags.FLAGS_NONE,
         )
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(PREFERENCES_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     def do_activate(self) -> None:
         Gtk.Window.set_default_icon_name("hkrime")

@@ -24,7 +24,9 @@ struct _IBusRimeEngine {
   RimeStatus status;
   IBusLookupTable* table;
   IBusPropList* props;
-  gboolean ui_visible;
+  gboolean focused;
+  gboolean disabled;
+  gboolean lookup_visible;
   gboolean preedit_visible;
   gboolean aux_visible;
 };
@@ -100,9 +102,6 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
   RIME_STRUCT_INIT(RimeStatus, rime_engine->status);
   RIME_STRUCT_CLEAR(rime_engine->status);
 
-  rime_engine->ui_visible = FALSE;
-  rime_engine->preedit_visible = FALSE;
-  rime_engine->aux_visible = FALSE;
   rime_engine->table = ibus_lookup_table_new(9, 0, TRUE, FALSE);
   g_object_ref_sink(rime_engine->table);
 
@@ -265,10 +264,32 @@ ibus_rime_sync_toggle_properties(IBusRimeEngine *rime_engine)
   ibus_rime_sync_toggle_property(rime_engine, 3, "global_emoji");
 }
 
+static gboolean
+ibus_rime_accepts_input(IBusRimeEngine *self)
+{
+  return self->focused && !self->disabled;
+}
+
+static void
+ibus_rime_hide_ui(IBusRimeEngine *self)
+{
+  IBusEngine *engine = (IBusEngine *)self;
+  if (self->lookup_visible)
+    ibus_engine_hide_lookup_table(engine);
+  if (self->aux_visible)
+    ibus_engine_hide_auxiliary_text(engine);
+  if (self->preedit_visible)
+    ibus_engine_hide_preedit_text(engine);
+  self->lookup_visible = self->aux_visible = self->preedit_visible = FALSE;
+  ibus_lookup_table_clear(self->table);
+}
+
 static void
 ibus_rime_engine_focus_in (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  rime_engine->focused = TRUE;
+  if (rime_engine->disabled) return;
   ibus_engine_register_properties(engine, rime_engine->props);
   if (!rime_engine->session_id || !rime_api->find_session(rime_engine->session_id)) {
     ibus_rime_create_session(rime_engine);
@@ -282,18 +303,11 @@ ibus_rime_engine_focus_out (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
   hkrime_on_editor_boundary();
-  if (rime_engine->ui_visible) {
-    if (rime_engine->preedit_visible) {
-      ibus_engine_hide_preedit_text(engine);
-      rime_engine->preedit_visible = FALSE;
-    }
-    if (rime_engine->aux_visible) {
-      ibus_engine_hide_auxiliary_text(engine);
-      rime_engine->aux_visible = FALSE;
-    }
-    ibus_engine_hide_lookup_table(engine);
-    rime_engine->ui_visible = FALSE;
-  }
+  rime_engine->focused = FALSE;
+  ibus_rime_hide_ui(rime_engine);
+  // A global IBus engine can be reused by a different input context.
+  if (rime_engine->session_id)
+    rime_api->clear_composition(rime_engine->session_id);
 }
 
 static void
@@ -307,14 +321,18 @@ ibus_rime_engine_reset (IBusEngine *engine)
     // Clear uncommited contents of the pre-edit buffer.
     ibus_engine_update_preedit_text_with_mode(
         engine, ibus_text_new_from_static_string(""), 0, FALSE, IBUS_ENGINE_PREEDIT_CLEAR);
-    rime_engine->ui_visible = TRUE;
-    ibus_rime_engine_update(rime_engine);
+    ibus_rime_hide_ui(rime_engine);
   }
 }
 
 static void
 ibus_rime_engine_enable (IBusEngine *engine)
 {
+  IBusRimeEngine *self = (IBusRimeEngine *)engine;
+  if (!self->disabled) return;
+  self->disabled = FALSE;
+  if (self->focused)
+    ibus_rime_engine_focus_in(engine);
 }
 
 static void
@@ -322,7 +340,8 @@ ibus_rime_engine_disable (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
   hkrime_on_editor_boundary();
-  rime_engine->ui_visible = FALSE;
+  rime_engine->disabled = TRUE;
+  ibus_rime_hide_ui(rime_engine);
   if (rime_engine->session_id) {
     rime_api->destroy_session(rime_engine->session_id);
     rime_engine->session_id = 0;
@@ -384,6 +403,8 @@ static void ibus_rime_update_status(IBusRimeEngine *rime_engine,
 
 static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
 {
+  if (!ibus_rime_accepts_input(rime_engine)) return;
+
   // update properties
   RIME_STRUCT(RimeStatus, status);
   if (rime_api->get_status(rime_engine->session_id, &status)) {
@@ -411,22 +432,10 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
   RIME_STRUCT(RimeContext, context);
   if (!rime_api->get_context(rime_engine->session_id, &context) ||
       context.composition.length == 0) {
-    if (rime_engine->ui_visible) {
-      if (rime_engine->preedit_visible) {
-        ibus_engine_hide_preedit_text((IBusEngine *)rime_engine);
-        rime_engine->preedit_visible = FALSE;
-      }
-      if (rime_engine->aux_visible) {
-        ibus_engine_hide_auxiliary_text((IBusEngine *)rime_engine);
-        rime_engine->aux_visible = FALSE;
-      }
-      ibus_engine_hide_lookup_table((IBusEngine *)rime_engine);
-      rime_engine->ui_visible = FALSE;
-    }
+    ibus_rime_hide_ui(rime_engine);
     rime_api->free_context(&context);
     return;
   }
-  rime_engine->ui_visible = TRUE;
 
   IBusText* inline_text = NULL;
   IBusText* auxiliary_text = NULL;
@@ -615,9 +624,11 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
         rime_engine->table, g_ibus_rime_settings.lookup_table_orientation);
     ibus_engine_update_lookup_table(
         (IBusEngine *)rime_engine, rime_engine->table, TRUE);
+    rime_engine->lookup_visible = TRUE;
   }
-  else {
+  else if (rime_engine->lookup_visible) {
     ibus_engine_hide_lookup_table((IBusEngine *)rime_engine);
+    rime_engine->lookup_visible = FALSE;
   }
 
   // end updating UI
@@ -636,6 +647,8 @@ ibus_rime_engine_process_key_event (IBusEngine *engine,
   }
   
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+
+  if (!ibus_rime_accepts_input(rime_engine)) return FALSE;
 
   modifiers &= (IBUS_RELEASE_MASK | IBUS_LOCK_MASK | IBUS_SHIFT_MASK |
                 IBUS_CONTROL_MASK | IBUS_MOD1_MASK);
@@ -736,6 +749,7 @@ static void ibus_rime_engine_candidate_clicked (IBusEngine *engine,
                                                 guint state)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  if (!ibus_rime_accepts_input(rime_engine) || !rime_engine->lookup_visible) return;
   if (RIME_API_AVAILABLE(rime_api, select_candidate)) {
     RIME_STRUCT(RimeContext, context);
     if (!rime_api->get_context(rime_engine->session_id, &context) ||
@@ -753,14 +767,16 @@ static void ibus_rime_engine_candidate_clicked (IBusEngine *engine,
 
 static void ibus_rime_engine_page_up (IBusEngine *engine)
 {
-    IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
-    rime_api->process_key(rime_engine->session_id, IBUS_KEY_Page_Up, 0);
-    ibus_rime_engine_update(rime_engine);
+  IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  if (!ibus_rime_accepts_input(rime_engine) || !rime_engine->lookup_visible) return;
+  rime_api->process_key(rime_engine->session_id, IBUS_KEY_Page_Up, 0);
+  ibus_rime_engine_update(rime_engine);
 }
 
 static void ibus_rime_engine_page_down (IBusEngine *engine)
 {
-    IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
-    rime_api->process_key(rime_engine->session_id, IBUS_KEY_Page_Down, 0);
-    ibus_rime_engine_update(rime_engine);
+  IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  if (!ibus_rime_accepts_input(rime_engine) || !rime_engine->lookup_visible) return;
+  rime_api->process_key(rime_engine->session_id, IBUS_KEY_Page_Down, 0);
+  ibus_rime_engine_update(rime_engine);
 }

@@ -1,6 +1,7 @@
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import St from 'gi://St';
-import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as IBusManager from 'resource:///org/gnome/shell/misc/ibusManager.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const VALID_THEMES = new Set([
@@ -26,7 +27,8 @@ export default class HkrimeThemeExtension extends Extension {
             [this._ifaceSettings, this._ifaceSettings.connect('changed::color-scheme', () => this._apply())],
         ];
 
-        this._origUserArrowSide = null;
+        this._manager = IBusManager.getIBusManager();
+        this._popup = this._manager?._candidatePopup;
         this._installPositionStabilizer();
         this._apply();
     }
@@ -40,115 +42,88 @@ export default class HkrimeThemeExtension extends Extension {
             this._signals = null;
         }
         this._clearClasses();
+        this._popup = null;
+        this._manager = null;
         this._settings = null;
         this._ifaceSettings = null;
     }
 
-    _getPopup() {
-        return Main.panel?.statusArea?.keyboard?._inputSourceManager?._ibusManager?._candidatePopup ?? null;
-    }
-
-    _updateArrowSide(popup, sourceActor) {
-        const actor = sourceActor ?? popup._dummyCursor;
-        if (!actor) return;
-        let [cx, cy] = actor.get_transformed_position();
-        if (cx === 0 && cy === 0 && (actor.x !== 0 || actor.y !== 0)) {
-            cx = actor.x;
-            cy = actor.y;
-        }
-        const cw = actor.width || 0;
-        const ch = actor.height || 20;
-        if (cx === 0 && cy === 0 && cw === 0 && actor.height === 0) return;
-
-        const idx = Main.layoutManager.findIndexForActor(actor);
-        const workArea = idx >= 0
-            ? Main.layoutManager.getWorkAreaForMonitor(idx)
-            : Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
-        if (!workArea) return;
-
-        const spaceBelow = (workArea.y + workArea.height) - (cy + ch);
-        const spaceAbove = cy - workArea.y;
-        const popupH = Math.max(popup.height || 0, 220);
-
-        if (this._latchedSide === St.Side.BOTTOM) {
-            if (spaceBelow >= popupH + 48) {
-                this._latchedSide = St.Side.TOP;
-            }
-        } else {
-            if (spaceBelow < popupH && spaceAbove > spaceBelow) {
-                this._latchedSide = St.Side.BOTTOM;
-            } else {
-                this._latchedSide = St.Side.TOP;
-            }
-        }
-        popup._userArrowSide = this._latchedSide;
-        popup._arrowSide = this._latchedSide;
-    }
-
     _installPositionStabilizer() {
-        const popup = this._getPopup();
-        if (!popup || this._origSetPosition) return;
+        const popup = this._popup;
+        if (typeof popup?._calculateArrowSide !== 'function')
+            return;
 
-        this._origUserArrowSide = popup._userArrowSide ?? St.Side.TOP;
-        this._origSetPosition = popup.setPosition.bind(popup);
-        this._origOpen = popup.open.bind(popup);
-        this._latchedSide = null;
-
-        const self = this;
-        popup.setPosition = function (sourceActor, alignment) {
-            self._updateArrowSide(popup, sourceActor);
-            return self._origSetPosition(sourceActor, alignment);
+        // BoxPointer has measured the current candidates and selected the
+        // cursor's monitor by this point. Leave allocation and repaint to Shell.
+        const original = popup._calculateArrowSide;
+        const reset = () => {
+            this._above = false;
         };
-        popup.open = function (animate, onComplete) {
-            self._updateArrowSide(popup, popup._dummyCursor);
-            return self._origOpen(animate, onComplete);
-        };
+        reset();
+        this._calculateSide = side => {
+            const area = popup._workArea;
+            const cursor = popup._sourceExtents;
+            if (this._manager?._currentEngineName !== 'rime' ||
+                side !== St.Side.TOP || !area || !cursor)
+                return original.call(popup, side);
 
-        this._popupSignals = [
-            [popup, popup.connect('notify::visible', () => {
-                if (!popup.visible) {
-                    this._latchedSide = null;
-                    if (this._origUserArrowSide !== null) {
-                        popup._userArrowSide = this._origUserArrowSide;
-                    }
-                }
-            })],
-            [global.display, global.display.connect('notify::focus-window', () => {
-                this._latchedSide = null;
-                if (this._origUserArrowSide !== null) {
-                    popup._userArrowSide = this._origUserArrowSide;
-                }
-            })],
-        ];
+            const top = cursor.get_top_left().y;
+            const bottom = cursor.get_bottom_right().y;
+            const height = popup.get_preferred_size()[3] +
+                popup.get_theme_node().get_length('-boxpointer-gap');
+            if (!(height > 0 && top >= area.y && bottom <= area.y + area.height))
+                return original.call(popup, side);
+
+            const above = top - area.y;
+            const below = area.y + area.height - bottom;
+            // Keep a short last page on the same side until the popup closes.
+            this._above = above >= height
+                ? this._above || below < height
+                : below < height && above > below;
+            return this._above ? St.Side.BOTTOM : St.Side.TOP;
+        };
+        this._originalSide = original;
+        popup._calculateArrowSide = this._calculateSide;
+        this._signals.push(
+            [popup, popup.connect('notify::visible', reset)],
+            [this._manager, this._manager.connect('focus-out', reset)],
+            [global.display, global.display.connect('notify::focus-window', reset)]
+        );
+        // Shell can allocate the popup before the invisible cursor actor.
+        // Recheck once after that actor moves, outside the allocation pass.
+        const cursor = popup._dummyCursor;
+        if (cursor) {
+            const id = cursor.connect('notify::allocation', () => {
+                if (!popup.visible || this._relayoutId ||
+                    this._manager._currentEngineName !== 'rime')
+                    return;
+                this._relayoutId = GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, () => {
+                    this._relayoutId = 0;
+                    if (popup.visible)
+                        popup.queue_relayout();
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+            this._signals.push([cursor, id]);
+        }
+        popup.queue_relayout();
     }
 
     _removePositionStabilizer() {
-        if (this._popupSignals) {
-            for (const [obj, id] of this._popupSignals) {
-                obj.disconnect(id);
-            }
-            this._popupSignals = null;
+        if (this._relayoutId) {
+            GLib.Source.remove(this._relayoutId);
+            this._relayoutId = 0;
         }
-        const popup = this._getPopup();
-        if (popup) {
-            if (this._origSetPosition) {
-                popup.setPosition = this._origSetPosition;
-            }
-            if (this._origOpen) {
-                popup.open = this._origOpen;
-            }
-            if (this._origUserArrowSide !== null) {
-                popup._userArrowSide = this._origUserArrowSide;
-            }
+        if (this._calculateSide && this._popup._calculateArrowSide === this._calculateSide) {
+            this._popup._calculateArrowSide = this._originalSide;
+            this._popup.queue_relayout();
         }
-        this._origSetPosition = null;
-        this._origOpen = null;
-        this._origUserArrowSide = null;
-        this._latchedSide = null;
+        this._calculateSide = null;
+        this._originalSide = null;
     }
 
     _clearClasses() {
-        const popup = this._getPopup();
+        const popup = this._popup;
         if (popup && this._appliedClasses) {
             for (const cls of this._appliedClasses) {
                 popup.remove_style_class_name(cls);
@@ -159,7 +134,7 @@ export default class HkrimeThemeExtension extends Extension {
     }
 
     _setPageButtonsHidden(hidden) {
-        const btnBox = this._getPopup()?._candidateArea?._buttonBox;
+        const btnBox = this._popup?._candidateArea?._buttonBox;
         if (!btnBox) return;
         if (hidden) {
             if (!this._btnBoxHookId) {
@@ -195,7 +170,7 @@ export default class HkrimeThemeExtension extends Extension {
 
     _apply() {
         this._clearClasses();
-        const popup = this._getPopup();
+        const popup = this._popup;
         if (!popup || !this._settings) {
             return;
         }
