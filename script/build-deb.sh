@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.6.1-hkrime2}"
+VERSION="${1:-1.6.0-1}"
 ARCH="$(dpkg --print-architecture)"
 OUT_DIR="${2:-/tmp}"
 HKRIME_ASSETS_DIR="${HKRIME_ASSETS_DIR:-/home/hazukie/Projects/common/trime-workspace/hkrime/app/src/main/assets/rime}"

@@ -23,7 +23,7 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  #
 EXT_UUID = "hkrime-theme@hazukieq"
 EXT_SCHEMA_ID = "org.gnome.shell.extensions.hkrime-theme"
 
-RELEASE_TAG = "v1.6.1-hkrime2"
+RELEASE_TAG = "v1.6.0"
 RELEASE_BASE_URL = f"https://github.com/hazukieq/hkrime-ibus/releases/download/{RELEASE_TAG}"
 
 BUILTIN_SCHEMA_BUNDLE_NAME = "hkrime-builtin-schemas.tar.xz"

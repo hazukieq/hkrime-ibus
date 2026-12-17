@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 project(ibus-rime LANGUAGES C CXX)
 
-set(ibus_rime_version 1.6.1-hkrime)
+set(ibus_rime_version 1.6.0)
 
 set(HKRIME_JNI_DIR "/home/hazukie/Projects/common/trime-workspace/rime-jni"
     CACHE PATH "Path to hkrime customized rime-jni repository")
