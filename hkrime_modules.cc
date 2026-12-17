@@ -30,6 +30,24 @@ bool ReadConfigBool(RimeApi* api, RimeConfig* cfg, bool has_cfg, const char* key
   return fallback;
 }
 
+bool HasSection(RimeApi* api, RimeConfig* cfg, const char* key) {
+  RimeConfigIterator it = {};
+  if (!api->config_begin_map(&it, cfg, key)) return false;
+  api->config_end(&it);
+  return true;
+}
+
+bool SupportsSentences(RimeApi* api, const std::string& id) {
+  RimeConfig schema = {};
+  if (!api->schema_open(id.c_str(), &schema)) return false;
+  const bool supported = (HasSection(api, &schema, "phonology") ||
+                          HasSection(api, &schema, "double_pinyin")) &&
+                         HasSection(api, &schema, "lexicon") &&
+                         ReadConfigBool(api, &schema, true, "lexicon/sentence", true);
+  api->config_close(&schema);
+  return supported;
+}
+
 void SetOptionIfChanged(RimeApi* api, RimeSessionId sid, const char* opt, bool want) {
   if ((api->get_option(sid, opt) != False) != want) {
     api->set_option(sid, opt, want ? True : False);
@@ -58,7 +76,16 @@ extern "C" void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session
   const bool ywz = ReadConfigBool(api, &cfg, has_cfg, "hkrime/ywz", true);
   const bool custom_phrase = ReadConfigBool(api, &cfg, has_cfg, "hkrime/custom_phrase", true);
   const bool traditional = ReadConfigBool(api, &cfg, has_cfg, "hkrime/traditional", false);
-  const bool grammar = ReadConfigBool(api, &cfg, has_cfg, "hkrime/grammar", true);
+  char schema[512] = {};
+  api->get_current_schema(session_id, schema, sizeof(schema) - 1);
+  const std::string id(schema);
+  const bool phonetic = SupportsSentences(api, id);
+  const std::string base = "hkrime/schemas/" + id + "/";
+  const bool legacy = ReadConfigBool(api, &cfg, has_cfg, "hkrime/grammar", true);
+  const bool grammar = phonetic &&
+      ReadConfigBool(api, &cfg, has_cfg, (base + "grammar").c_str(), legacy);
+  const bool mandarin = phonetic && id.find("hakka") != std::string::npos &&
+      ReadConfigBool(api, &cfg, has_cfg, (base + "neural_mandarin").c_str(), false);
   if (has_cfg) {
     api->config_close(&cfg);
   }
@@ -67,9 +94,11 @@ extern "C" void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session
   SetOptionIfChanged(api, session_id, "global_custom_phrase", custom_phrase);
   SetOptionIfChanged(api, session_id, "global_script_convert", traditional);
   SetOptionIfChanged(api, session_id, "hkrime_grammar_off", !grammar);
+  SetOptionIfChanged(api, session_id, "hkrime_neural_mandarin", mandarin);
+  SetOptionIfChanged(api, session_id, "_hkrime_phonetic", phonetic);
 }
 
-extern "C" void hkrime_on_commit(const char* schema_id, const char* committed_utf8) {
+extern "C" void hkrime_on_commit(const char* schema_id, Bool force_mandarin, const char* committed_utf8) {
   if (!committed_utf8 || committed_utf8[0] == '\0') return;
   auto& lm = hkrime::NeuralLmEngine::Instance();
   if (!lm.IsLoaded()) return;
@@ -85,8 +114,9 @@ extern "C" void hkrime_on_commit(const char* schema_id, const char* committed_ut
 
   const std::string sid = schema_id ? schema_id : "";
   const bool is_dialect = (sid.find("hakka") != std::string::npos);
-  const int model_lang = is_dialect ? 1 : 0;
-  const int memory_bucket = is_dialect ? 1 : 0;
+  // Match neural_sentence_rescorer.cc: Mandarin, dialect, dialect with Mandarin weights.
+  const int model_lang = (is_dialect && !force_mandarin) ? 1 : 0;
+  const int memory_bucket = is_dialect ? (force_mandarin ? 2 : 1) : 0;
   const int lang_param = (memory_bucket << 8) | model_lang;
   lm.RecordCommit(lang_param, prefix_before, word);
 }

@@ -10,7 +10,7 @@
 extern RimeApi *rime_api;
 
 extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
-extern void hkrime_on_commit(const char* schema_id, const char* committed_utf8);
+extern void hkrime_on_commit(const char* schema_id, Bool force_mandarin, const char* committed_utf8);
 extern void hkrime_on_editor_boundary(void);
 
 typedef struct _IBusRimeEngine IBusRimeEngine;
@@ -34,6 +34,9 @@ struct _IBusRimeEngine {
 struct _IBusRimeEngineClass {
   IBusEngineClass parent;
 };
+
+// The global engine keeps its session while focus moves to preferences.
+static IBusRimeEngine *current_engine;
 
 /* functions prototype */
 static void ibus_rime_engine_class_init (IBusRimeEngineClass *klass);
@@ -98,6 +101,7 @@ static void
 ibus_rime_engine_init (IBusRimeEngine *rime_engine)
 {
   ibus_rime_create_session(rime_engine);
+  if (!current_engine) current_engine = rime_engine;
 
   RIME_STRUCT_INIT(RimeStatus, rime_engine->status);
   RIME_STRUCT_CLEAR(rime_engine->status);
@@ -213,6 +217,7 @@ ibus_rime_engine_init (IBusRimeEngine *rime_engine)
 static void
 ibus_rime_engine_destroy (IBusRimeEngine *rime_engine)
 {
+  if (current_engine == rime_engine) current_engine = NULL;
   if (rime_engine->session_id) {
     rime_api->destroy_session(rime_engine->session_id);
     rime_engine->session_id = 0;
@@ -288,6 +293,7 @@ static void
 ibus_rime_engine_focus_in (IBusEngine *engine)
 {
   IBusRimeEngine *rime_engine = (IBusRimeEngine *)engine;
+  current_engine = rime_engine;
   rime_engine->focused = TRUE;
   if (rime_engine->disabled) return;
   ibus_engine_register_properties(engine, rime_engine->props);
@@ -423,7 +429,10 @@ static void ibus_rime_engine_update(IBusRimeEngine *rime_engine)
     text = ibus_text_new_from_string(commit.text);
     // the text object will be released by ibus
     ibus_engine_commit_text((IBusEngine *)rime_engine, text);
-    hkrime_on_commit(rime_engine->status.schema_id, commit.text);
+    if (rime_api->get_option(rime_engine->session_id, "_hkrime_phonetic"))
+      hkrime_on_commit(rime_engine->status.schema_id,
+                       rime_api->get_option(rime_engine->session_id, "hkrime_neural_mandarin"),
+                       commit.text);
     rime_api->free_commit(&commit);
   }
 
@@ -779,4 +788,89 @@ static void ibus_rime_engine_page_down (IBusEngine *engine)
   if (!ibus_rime_accepts_input(rime_engine) || !rime_engine->lookup_visible) return;
   rime_api->process_key(rime_engine->session_id, IBUS_KEY_Page_Down, 0);
   ibus_rime_engine_update(rime_engine);
+}
+
+// Export only schema selection and model status on the private IBus connection.
+// RimeSelectSchema accepts arbitrary IDs, so check both the deployed list and
+// the compiled schema before replacing a working input session.
+static gboolean schema_available(const char *id) {
+  RimeSchemaList list = {0};
+  if (!*id || !rime_api->get_schema_list(&list)) return FALSE;
+  gboolean found = FALSE;
+  for (size_t i = 0; i < list.size; ++i) {
+    if (!strcmp(list.list[i].schema_id, id)) {
+      found = TRUE;
+      break;
+    }
+  }
+  rime_api->free_schema_list(&list);
+  RimeConfig cfg = {0};
+  if (!found || !rime_api->schema_open(id, &cfg)) return FALSE;
+  found = g_strcmp0(id, rime_api->config_get_cstring(&cfg, "schema/schema_id")) == 0;
+  rime_api->config_close(&cfg);
+  return found;
+}
+
+static void schema_method(GDBusConnection *connection, const gchar *sender,
+                          const gchar *path, const gchar *interface, const gchar *method,
+                          GVariant *params, GDBusMethodInvocation *call, gpointer data) {
+  IBusRimeEngine *self = current_engine;
+  if (!self || self->disabled || rime_api->is_maintenance_mode()) {
+    g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_BUSY,
+                                                 "输入引擎尚未就绪");
+    return;
+  }
+  if (!rime_api->find_session(self->session_id))
+    ibus_rime_create_session(self);
+  RimeSessionId sid = self->session_id;
+  char current[512] = {0};
+  if (!sid || !rime_api->get_current_schema(sid, current, sizeof(current) - 1)) {
+    g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                                 "无法读取当前方案");
+    return;
+  }
+  if (!strcmp(method, "Select")) {
+    const char *id;
+    g_variant_get(params, "(&s)", &id);
+    if (!schema_available(id)) {
+      g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                                                   "方案尚未启用或编译");
+      return;
+    }
+    if (strcmp(current, id)) {
+      if (!rime_api->select_schema(sid, id) ||
+          !rime_api->get_current_schema(sid, current, sizeof(current) - 1) ||
+          strcmp(current, id)) {
+        g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                                     "切换方案失败");
+        return;
+      }
+      hkrime_on_editor_boundary();
+      ibus_rime_hide_ui(self);
+      hkrime_apply_desktop_options(rime_api, sid);
+      ibus_rime_engine_update(self);
+    }
+  }
+  g_dbus_method_invocation_return_value(call, g_variant_new("(sbb)", current,
+      !rime_api->get_option(sid, "hkrime_grammar_off"),
+      rime_api->get_option(sid, "hkrime_neural_mandarin")));
+}
+
+void ibus_rime_register_schemas(GDBusConnection *bus) {
+  static const GDBusInterfaceVTable vtable = {.method_call = schema_method};
+  const char *xml =
+      "<node><interface name='im.rime.Rime.Schemas'>"
+      "<method name='Current'><arg type='s' direction='out'/>"
+      "<arg type='b' direction='out'/><arg type='b' direction='out'/></method>"
+      "<method name='Select'><arg type='s' direction='in'/><arg type='s' direction='out'/>"
+      "<arg type='b' direction='out'/><arg type='b' direction='out'/></method>"
+      "</interface></node>";
+  GError *error = NULL;
+  GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(xml, &error);
+  if (!info || !g_dbus_connection_register_object(bus, "/im/rime/Rime/Schemas",
+          info->interfaces[0], &vtable, NULL, NULL, &error)) {
+    g_warning("Could not register schema controls: %s", error->message);
+    g_error_free(error);
+  }
+  if (info) g_dbus_node_info_unref(info);
 }

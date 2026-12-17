@@ -21,6 +21,7 @@
 #define DISTRIBUTION_VERSION IBUS_RIME_VERSION
 
 extern void hkrime_register_modules(const char* user_data_dir);
+extern void hkrime_on_editor_boundary(void);
 extern void hkrime_apply_desktop_options(RimeApi* api, RimeSessionId session_id);
 
 RimeApi *rime_api = NULL;
@@ -42,6 +43,7 @@ static gboolean handle_deploy(gpointer data) {
 static gboolean apply_desktop_options_idle(gpointer data) {
   RimeSessionId session_id = (RimeSessionId)(uintptr_t)data;
   if (rime_api && session_id && rime_api->find_session(session_id)) {
+    hkrime_on_editor_boundary();
     hkrime_apply_desktop_options(rime_api, session_id);
   }
   return G_SOURCE_REMOVE;
@@ -137,6 +139,7 @@ static void rime_with_ibus() {
   ibus_rime_start(full_check);
   ibus_rime_load_settings();
 
+  ibus_rime_register_schemas(ibus_bus_get_connection(bus));
   ibus_main();
 
   ibus_rime_stop();

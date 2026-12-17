@@ -7,5 +7,6 @@
         (ibus_rime_engine_get_type())
 
 GType ibus_rime_engine_get_type();
+void ibus_rime_register_schemas(GDBusConnection *bus);
 
 #endif

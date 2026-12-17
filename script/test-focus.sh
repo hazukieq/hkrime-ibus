@@ -12,10 +12,10 @@ mkdir -p "$target/build"
 cp -L "$source_dir/build/"{default.yaml,hakka.*} "$target/build/"
 cp -rL "$source_dir/opencc" "$target/"
 # Use the compiled schema as-is without triggering workspace maintenance.
-echo "var: {last_build_time: $(date +%s), previously_selected_schema: hakka}" > "$target/user.yaml"
 for inline in true false; do
     echo "patch: {style/inline_preedit: $inline}" > "$target/ibus_rime.custom.yaml"
     rm -f "$target/build/ibus_rime.yaml"
+    echo "var: {last_build_time: $(date +%s), previously_selected_schema: hakka}" > "$target/user.yaml"
     dbus-run-session -- bash -eu -c '
         export IBUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
         build-hkrime/ibus-engine-rime --ibus &
