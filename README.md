@@ -30,7 +30,7 @@ Instead of depending on a system `librime.so` or LevelDB, `hkrime-ibus` statical
 - **Native GTK4 / Libadwaita Preferences (`ibus-setup-rime`)**：macOS 风格侧栏首选项，使用 GTK4 和 Libadwaita 构建，同时接入 **GNOME 设置 → 键盘 → 输入源 → 首选项** 与顶栏 IBus 托盘菜单，支持一键切换繁体输出、Emoji/颜文字联想、自定义短语、KenLM 语法、每页候选词数量（3–10）、横/竖排与行内预编辑样式。
 - **macOS-Inspired GNOME Shell Theme Extension (`hkrime-theme@hazukieq`)**：完整移植 Android 端 `ThemeTokens` 的 8 套内置主题（苹果浅色 / 苹果深色 / 暖纸护眼 / 樱花浅粉 / 抹茶青绿 / 经典白蓝 / GitHub / MD3 主题色）及配套深色方案，支持实时热切换、隐藏空翻页栏、以及根据光标所在工作区与候选窗实际高度自动选择上下位置。
 - **桌面通知**：部署和同步在 800 毫秒内结束时只通知结果。耗时较长时先显示更新提示，完成后替换为结果。通知通过会话 D-Bus 异步发送。
-- **方案管理**　在「方案」页点「使用」即可切换已启用的方案。启停方案或更改模型后，点「应用并重启 IBus」。若要停用当前方案，请先切换到其他方案。支持整句的音码和双拼方案可分别设置语法模型，未单独设置时沿用原来的全局选项。高峰客语还可使用普通话神经底座，两个底座的学习记录分开保存。此选项需要本地双语神经模型，公开下载包只提供 KenLM。安装高峰客语、雾凇拼音、小鹤双拼和笔画后，可用 `xvfb-run -a script/test-schemas.sh` 在独立 IBus 环境验证切换和重启。
+- **方案管理**　在「方案」页点「使用」即可切换已启用的方案。启停方案或更改模型后，点「应用并重启 IBus」。若要停用当前方案，请先切换到其他方案。支持整句的音码和双拼方案可分别设置语法模型，未单独设置时沿用原来的全局选项。高峰客语还可使用普通话神经底座，两个底座的学习记录分开保存。此选项需要本地双语神经模型，公开下载包只提供 KenLM。点击方案行进入详情，可查看方案标识、词库和输入说明。码表方案可设置满码自动上屏、编码补全和最大码长，改动保存在对应的 `<方案标识>.custom.yaml`。安装高峰客语、雾凇拼音、小鹤双拼、五笔 86 和笔画后，可用 `xvfb-run -a script/test-schemas.sh` 在独立 IBus 环境验证切换和重启。
 - **候选窗与焦点**：在「候选窗」页预览横竖排、每页数量与配色。主题单独保存，输入设置需点击「应用并重启 IBus」。输入框失焦时取消未上屏的组合，重新聚焦后从空状态开始。安装高峰客语方案并完成构建后，可运行 `script/test-focus.sh` 在独立 D-Bus 中测试 `build-hkrime/ibus-engine-rime`。
 - **Isolated User Data Directory**：独立使用 `~/.config/ibus/hkrime`（遵循 `XDG_CONFIG_HOME`），与系统原版 `ibus-rime` 数据互不干扰。
 

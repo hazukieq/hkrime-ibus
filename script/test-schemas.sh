@@ -23,9 +23,11 @@ patch:
     - {schema: hakka}
     - {schema: rime_ice}
     - {schema: stroke}
+    - {schema: wubi86}
 EOF
 echo "var: {previously_selected_schema: hakka}" > "$target/user.yaml"
 echo 'patch: {hkrime/grammar: true}' > "$target/ibus_rime.custom.yaml"
+echo 'patch: {menu/page_size: 5}' > "$target/wubi86.custom.yaml"
 export IBUS_ADDRESS="unix:path=$work/ibus"
 dbus-run-session -- bash -eu -c '
 ibus-daemon -a "$IBUS_ADDRESS" --panel disable --config disable --emoji-extension disable --cache none >"$HOME/daemon-log" 2>&1 &
@@ -41,3 +43,5 @@ for pass in 1 2 3; do
     wait "$pid"
     trap "kill $daemon" EXIT
 done'
+
+cmp "$data/schemas/wubi86.schema.yaml" "$target/schemas/wubi86.schema.yaml"
