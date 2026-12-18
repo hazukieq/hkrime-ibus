@@ -21,13 +21,13 @@ cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
   -DCMAKE_INSTALL_LIBEXECDIR=/usr/lib
 cmake --build "${ROOT_DIR}/build" -j"$(nproc)"
 
-# Build clean built-in schema bundle (hakka + rime_ice + dicts + opencc, zero personal data)
-if [ ! -f "${HKRIME_ASSETS_DIR}/schemas/hakka.schema.yaml" ] || \
-   [ ! -f "${HKRIME_ASSETS_DIR}/schemas/rime_ice.schema.yaml" ]; then
+# Build clean built-in schema bundle (hakka + rime_ice + dicts + assoc + conv, zero personal data)
+if [ ! -f "${HKRIME_ASSETS_DIR}/schemas/hakka.toml" ] || \
+   [ ! -f "${HKRIME_ASSETS_DIR}/schemas/rime_ice.toml" ]; then
   echo "ERROR: Missing hakka/rime_ice assets in HKRIME_ASSETS_DIR=${HKRIME_ASSETS_DIR}" >&2
   exit 1
 fi
-tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" default.yaml schemas dicts opencc
+tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" default.yaml schemas dicts assoc conv
 
 # Stage only runtime files (exclude static librime.a / headers from subproject)
 install -Dm 755 "${ROOT_DIR}/build/ibus-engine-rime" "${STAGE}/usr/lib/ibus-rime/ibus-engine-rime"
