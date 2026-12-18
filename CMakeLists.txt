@@ -3,6 +3,9 @@ project(ibus-rime LANGUAGES C CXX)
 
 set(ibus_rime_version 1.6.0)
 
+option(HKRIME_USE_CORE "Build with zero-dependency hkrime-core engine (no librime)" ON)
+set(HKRIME_CORE_DIR "/home/hazukie/Projects/common/trime-workspace/hkrime-core"
+    CACHE PATH "Path to hkrime-core repository")
 set(HKRIME_JNI_DIR "/home/hazukie/Projects/common/trime-workspace/rime-jni"
     CACHE PATH "Path to hkrime customized rime-jni repository")
 
@@ -25,37 +28,6 @@ pkg_check_modules(IBus REQUIRED ibus-1.0)
 include_directories(${IBus_INCLUDE_DIRS})
 link_directories(${IBus_LIBRARY_DIRS})
 
-# Build customized hkrime librime statically (no LevelDB, no octagram, includes v2 compiler + ONCT + binary userdb)
-list(APPEND CMAKE_MODULE_PATH "${HKRIME_JNI_DIR}/librime/cmake")
-
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-set(BUILD_MERGED_PLUGINS OFF CACHE BOOL "" FORCE)
-set(BUILD_TEST OFF CACHE BOOL "" FORCE)
-set(BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
-set(BUILD_DATA OFF CACHE BOOL "" FORCE)
-set(ENABLE_LOGGING ON CACHE BOOL "" FORCE)
-set(ENABLE_THREADING ON CACHE BOOL "" FORCE)
-set(RIME_ENABLED_PLUGINS "" CACHE STRING "" FORCE)
-
-add_subdirectory("${HKRIME_JNI_DIR}/librime" hkrime-librime)
-
-file(GLOB KENLM_RUNTIME_SOURCES
-  "${HKRIME_JNI_DIR}/glue/kenlm/lm/*.cc"
-  "${HKRIME_JNI_DIR}/glue/kenlm/util/*.cc"
-  "${HKRIME_JNI_DIR}/glue/kenlm/util/double-conversion/*.cc"
-)
-
-set(HKRIME_ENGINE_SRCS
-  "${HKRIME_JNI_DIR}/glue/kenlm_grammar.cc"
-  "${HKRIME_JNI_DIR}/glue/neural_lm.cc"
-  "${HKRIME_JNI_DIR}/glue/neural_sentence_rescorer.cc"
-  ${KENLM_RUNTIME_SOURCES}
-)
-
-message(STATUS "hkrime engine source : ${HKRIME_JNI_DIR}")
-message(STATUS "RIME_DATA_DIR        : ${RIME_DATA_DIR}")
-add_definitions(-DKENLM_MAX_ORDER=6 -DRIME_DATA_DIR="${RIME_DATA_DIR}")
-
 set(ibus_rime_icons_dir "${CMAKE_INSTALL_FULL_DATADIR}/ibus-rime/icons")
 set(ibus_rime_setup_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-rime/ibus-setup-rime")
 configure_file(
@@ -63,35 +35,91 @@ configure_file(
   "${CMAKE_CURRENT_BINARY_DIR}/rime_config.h"
   @ONLY)
 
-include_directories(
-  "${CMAKE_CURRENT_BINARY_DIR}"
-  "${HKRIME_JNI_DIR}/glue"
-  "${HKRIME_JNI_DIR}/glue/kenlm"
-  "${HKRIME_JNI_DIR}/librime/include"
-  "${CMAKE_CURRENT_BINARY_DIR}/hkrime-librime/include"
-  "${HKRIME_JNI_DIR}/librime/src"
-  "${CMAKE_CURRENT_BINARY_DIR}/hkrime-librime/src"
-)
+if(HKRIME_USE_CORE)
+  set(HKRIME_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${HKRIME_CORE_DIR}" hkrime-core)
+  message(STATUS "hkrime engine backend : hkrime-core (${HKRIME_CORE_DIR})")
+  message(STATUS "RIME_DATA_DIR         : ${RIME_DATA_DIR}")
+  add_definitions(-DRIME_DATA_DIR="${RIME_DATA_DIR}")
 
-set(IBUS_RIME_SRCS
-  rime_main.c
-  rime_notification.c
-  rime_engine.c
-  rime_settings.c
-  hkrime_modules.cc
-)
+  include_directories(
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${HKRIME_CORE_DIR}/include"
+  )
 
-add_executable(ibus-engine-rime ${IBUS_RIME_SRCS} ${HKRIME_ENGINE_SRCS})
-target_link_libraries(ibus-engine-rime
-  ${IBus_LIBRARIES}
-  rime-static
-  glog
-  yaml-cpp
-  marisa
-  opencc
-  boost_regex
-  pthread
-)
+  add_executable(ibus-engine-rime
+    hkrime_core_main.c
+    rime_notification.c
+    hkrime_core_engine.c
+    hkrime_core_settings.c
+  )
+  target_link_libraries(ibus-engine-rime
+    ${IBus_LIBRARIES}
+    hkrime_core
+    pthread
+  )
+else()
+  # Legacy customized librime backend
+  list(APPEND CMAKE_MODULE_PATH "${HKRIME_JNI_DIR}/librime/cmake")
+
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  set(BUILD_MERGED_PLUGINS OFF CACHE BOOL "" FORCE)
+  set(BUILD_TEST OFF CACHE BOOL "" FORCE)
+  set(BUILD_SAMPLE OFF CACHE BOOL "" FORCE)
+  set(BUILD_DATA OFF CACHE BOOL "" FORCE)
+  set(ENABLE_LOGGING ON CACHE BOOL "" FORCE)
+  set(ENABLE_THREADING ON CACHE BOOL "" FORCE)
+  set(RIME_ENABLED_PLUGINS "" CACHE STRING "" FORCE)
+
+  add_subdirectory("${HKRIME_JNI_DIR}/librime" hkrime-librime)
+
+  file(GLOB KENLM_RUNTIME_SOURCES
+    "${HKRIME_JNI_DIR}/glue/kenlm/lm/*.cc"
+    "${HKRIME_JNI_DIR}/glue/kenlm/util/*.cc"
+    "${HKRIME_JNI_DIR}/glue/kenlm/util/double-conversion/*.cc"
+  )
+
+  set(HKRIME_ENGINE_SRCS
+    "${HKRIME_JNI_DIR}/glue/kenlm_grammar.cc"
+    "${HKRIME_JNI_DIR}/glue/neural_lm.cc"
+    "${HKRIME_JNI_DIR}/glue/neural_sentence_rescorer.cc"
+    ${KENLM_RUNTIME_SOURCES}
+  )
+
+  message(STATUS "hkrime engine source : ${HKRIME_JNI_DIR}")
+  message(STATUS "RIME_DATA_DIR        : ${RIME_DATA_DIR}")
+  add_definitions(-DKENLM_MAX_ORDER=6 -DRIME_DATA_DIR="${RIME_DATA_DIR}")
+
+  include_directories(
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${HKRIME_JNI_DIR}/glue"
+    "${HKRIME_JNI_DIR}/glue/kenlm"
+    "${HKRIME_JNI_DIR}/librime/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/hkrime-librime/include"
+    "${HKRIME_JNI_DIR}/librime/src"
+    "${CMAKE_CURRENT_BINARY_DIR}/hkrime-librime/src"
+  )
+
+  set(IBUS_RIME_SRCS
+    rime_main.c
+    rime_notification.c
+    rime_engine.c
+    rime_settings.c
+    hkrime_modules.cc
+  )
+
+  add_executable(ibus-engine-rime ${IBUS_RIME_SRCS} ${HKRIME_ENGINE_SRCS})
+  target_link_libraries(ibus-engine-rime
+    ${IBus_LIBRARIES}
+    rime-static
+    glog
+    yaml-cpp
+    marisa
+    opencc
+    boost_regex
+    pthread
+  )
+endif()
 
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/rime.xml.in"
