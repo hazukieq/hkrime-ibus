@@ -2,6 +2,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import * as IBusManager from 'resource:///org/gnome/shell/misc/ibusManager.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const VALID_THEMES = new Set([
@@ -30,10 +31,12 @@ export default class HkrimeThemeExtension extends Extension {
         this._manager = IBusManager.getIBusManager();
         this._popup = this._manager?._candidatePopup;
         this._installPositionStabilizer();
+        this._installPanelBrand();
         this._apply();
     }
 
     disable() {
+        this._removePanelBrand();
         this._removePositionStabilizer();
         if (this._signals) {
             for (const [obj, id] of this._signals) {
@@ -120,6 +123,170 @@ export default class HkrimeThemeExtension extends Extension {
         }
         this._calculateSide = null;
         this._originalSide = null;
+    }
+
+    _installPanelBrand() {
+        this._brandSignals = [];
+        this._panelIcon = null;
+        this._menuIcon = null;
+        this._brandedLabel = null;
+        this._brandedMenuIndicator = null;
+        this._brandedMenuLabel = null;
+        this._originalMenuText = null;
+        this._symbolicGicon = null;
+
+        try {
+            const iconFile = this.dir.get_child('icons').get_child('hkrime-symbolic.svg');
+            if (!iconFile.query_exists(null))
+                return;
+            this._symbolicGicon = new Gio.FileIcon({file: iconFile});
+
+            const kb = Main.panel?.statusArea?.keyboard;
+            const ism = kb?._inputSourceManager;
+            if (!kb || !ism)
+                return;
+
+            const refresh = () => this._syncPanelBrand();
+            this._brandSignals.push(
+                [ism, ism.connect('sources-changed', refresh)],
+                [ism, ism.connect('current-source-changed', refresh)]
+            );
+            this._syncPanelBrand();
+        } catch (e) {
+            logError(e, 'hkrime-theme: panel branding init failed');
+        }
+    }
+
+    _clearPanelBrandActors() {
+        const panelIcon = this._panelIcon;
+        this._panelIcon = null;
+        if (panelIcon) {
+            try { panelIcon.destroy(); } catch (_) {}
+        }
+        const menuIcon = this._menuIcon;
+        this._menuIcon = null;
+        if (menuIcon) {
+            try { menuIcon.destroy(); } catch (_) {}
+        }
+        const label = this._brandedLabel;
+        this._brandedLabel = null;
+        if (label) {
+            try {
+                const kb = Main.panel?.statusArea?.keyboard;
+                const cur = kb?._inputSourceManager?.currentSource;
+                if (cur && kb._indicatorLabels?.[cur.index] === label)
+                    label.show();
+            } catch (_) {}
+        }
+        const menuIndicator = this._brandedMenuIndicator;
+        this._brandedMenuIndicator = null;
+        if (menuIndicator) {
+            try { menuIndicator.show(); } catch (_) {}
+        }
+        const menuLabel = this._brandedMenuLabel;
+        const origText = this._originalMenuText;
+        this._brandedMenuLabel = null;
+        this._originalMenuText = null;
+        if (menuLabel && origText !== null) {
+            try { menuLabel.set_text(origText); } catch (_) {}
+        }
+    }
+
+    _removePanelBrand() {
+        if (this._brandSignals) {
+            for (const [obj, id] of this._brandSignals) {
+                try {
+                    obj.disconnect(id);
+                } catch (_) {}
+            }
+            this._brandSignals = null;
+        }
+        this._clearPanelBrandActors();
+        this._symbolicGicon = null;
+    }
+
+    _syncPanelBrand() {
+        this._clearPanelBrandActors();
+        try {
+            const kb = Main.panel?.statusArea?.keyboard;
+            const ism = kb?._inputSourceManager;
+            if (!kb || !ism || !this._symbolicGicon)
+                return;
+
+            const sources = ism.inputSources || {};
+            let rimeIndex = null;
+            for (const i in sources) {
+                const src = sources[i];
+                if (src && src.type === 'ibus' && src.id === 'rime') {
+                    rimeIndex = i;
+                    break;
+                }
+            }
+            if (rimeIndex === null)
+                return;
+
+            const menuItem = kb._menuItems?.[rimeIndex];
+            if (menuItem) {
+                if (menuItem.label) {
+                    const txt = menuItem.label.get_text();
+                    if (txt && txt.includes('Rime')) {
+                        this._brandedMenuLabel = menuItem.label;
+                        this._originalMenuText = txt;
+                        menuItem.label.connect('destroy', () => {
+                            if (this._brandedMenuLabel === menuItem.label) {
+                                this._brandedMenuLabel = null;
+                                this._originalMenuText = null;
+                            }
+                        });
+                        menuItem.label.set_text(txt.replace(/\bRime\b/g, 'HKRIME'));
+                    }
+                }
+                if (menuItem.indicator) {
+                    this._brandedMenuIndicator = menuItem.indicator;
+                    menuItem.indicator.connect('destroy', () => {
+                        if (this._brandedMenuIndicator === menuItem.indicator)
+                            this._brandedMenuIndicator = null;
+                    });
+                    menuItem.indicator.hide();
+                    this._menuIcon = new St.Icon({
+                        gicon: this._symbolicGicon,
+                        icon_size: 16,
+                        style_class: 'popup-menu-icon',
+                    });
+                    const createdMenuIcon = this._menuIcon;
+                    createdMenuIcon.connect('destroy', () => {
+                        if (this._menuIcon === createdMenuIcon)
+                            this._menuIcon = null;
+                    });
+                    menuItem.add_child(createdMenuIcon);
+                }
+            }
+
+            const cur = ism.currentSource;
+            const isRimeActive = cur && String(cur.index) === String(rimeIndex);
+            const indicatorLabel = kb._indicatorLabels?.[rimeIndex];
+            if (isRimeActive && indicatorLabel && kb._container) {
+                this._brandedLabel = indicatorLabel;
+                indicatorLabel.connect('destroy', () => {
+                    if (this._brandedLabel === indicatorLabel)
+                        this._brandedLabel = null;
+                });
+                indicatorLabel.hide();
+                this._panelIcon = new St.Icon({
+                    gicon: this._symbolicGicon,
+                    icon_size: 16,
+                    style_class: 'system-status-icon',
+                });
+                const createdPanelIcon = this._panelIcon;
+                createdPanelIcon.connect('destroy', () => {
+                    if (this._panelIcon === createdPanelIcon)
+                        this._panelIcon = null;
+                });
+                kb._container.add_child(createdPanelIcon);
+            }
+        } catch (e) {
+            logError(e, 'hkrime-theme: panel branding sync failed');
+        }
     }
 
     _clearClasses() {

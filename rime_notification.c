@@ -47,7 +47,7 @@ static void bus_ready(GObject *source, GAsyncResult *result, gpointer data) {
   const gboolean working = latest == RIME_UPDATE_START;
   const char *title = failed ? "输入法更新失败" :
                       working ? "正在更新输入法…" : "输入法已就绪";
-  const char *body = failed ? "请检查方案和词典配置。错误日志：/tmp/rime.ibus.ERROR" :
+  const char *body = failed ? "请检查方案和词典配置后重试。" :
                      working ? "正在处理配置和用户数据，请稍候。" : "";
   GVariantBuilder hints;
   g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
