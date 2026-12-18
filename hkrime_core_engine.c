@@ -12,8 +12,7 @@
 #define _(x) (x)
 
 extern HkEngine* g_hk_engine;
-extern guint g_hkrime_page_size;
-extern char g_hkrime_default_schema[128];
+#include "hkrime_core_config.h"
 extern void ibus_rime_start(gboolean full_check);
 
 typedef struct _IBusRimeEngine IBusRimeEngine;
@@ -74,17 +73,14 @@ static void ibus_rime_create_session(IBusRimeEngine* self) {
     hk_session_destroy(self->session);
     self->session = NULL;
   }
-  const char* target = self->current_schema[0] ? self->current_schema : g_hkrime_default_schema;
+  const char* target = hkrime_schema_enabled(self->current_schema)
+      ? self->current_schema : g_hkrime_default_schema;
+  if (!*target) return;
   self->session = hk_session_create(g_hk_engine, target);
-  if (!self->session) {
-    self->session = hk_session_create(g_hk_engine, NULL);
-  }
   if (self->session) {
-    hk_session_set_flags(self->session, HK_FLAG_NEURAL_LEARNING, HK_FLAG_NEURAL_LEARNING);
-    const HkSnapshot* snap = hk_session_snapshot(self->session, 1);
-    if (snap && snap->schema_id && *snap->schema_id) {
-      g_strlcpy(self->current_schema, snap->schema_id, sizeof(self->current_schema));
-    }
+    if (target != self->current_schema)
+      g_strlcpy(self->current_schema, target, sizeof(self->current_schema));
+    hkrime_apply_preferences(self->session, target);
   }
   self->page_offset = 0;
   self->cursor_in_page = 0;
@@ -264,6 +260,7 @@ static gboolean ibus_rime_engine_process_key_event(IBusEngine* engine,
                                                    guint modifiers) {
   (void)keycode;
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
+  if (!self->focused || self->disabled) return FALSE;
   if (!self->session) ibus_rime_create_session(self);
   if (!self->session) return FALSE;
 
@@ -384,7 +381,7 @@ static void ibus_rime_engine_focus_in(IBusEngine* engine) {
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
   current_engine = self;
   self->focused = TRUE;
-  self->disabled = FALSE;
+  if (self->disabled) return;
   self->props_initialized = FALSE;
   if (!self->session) ibus_rime_create_session(self);
   ibus_engine_register_properties(engine, self->props);
@@ -418,13 +415,17 @@ static void ibus_rime_engine_reset(IBusEngine* engine) {
 
 static void ibus_rime_engine_enable(IBusEngine* engine) {
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
+  if (!self->disabled) return;
   self->disabled = FALSE;
-  if (!self->session) ibus_rime_create_session(self);
+  if (self->focused) ibus_rime_engine_focus_in(engine);
 }
 
 static void ibus_rime_engine_disable(IBusEngine* engine) {
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
   self->disabled = TRUE;
+  self->shift_lone_pending = FALSE;
+  self->page_offset = 0;
+  self->cursor_in_page = 0;
   if (self->session) {
     hk_session_editor_boundary(self->session);
   }
@@ -436,6 +437,7 @@ static void ibus_rime_engine_disable(IBusEngine* engine) {
 
 static void ibus_rime_engine_page_up(IBusEngine* engine) {
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
+  if (!self->focused || self->disabled || !self->lookup_visible) return;
   guint page_size = g_hkrime_page_size;
   if (self->page_offset >= page_size) {
     self->page_offset -= page_size;
@@ -446,7 +448,10 @@ static void ibus_rime_engine_page_up(IBusEngine* engine) {
 
 static void ibus_rime_engine_page_down(IBusEngine* engine) {
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
+  if (!self->focused || self->disabled || !self->lookup_visible) return;
   guint page_size = g_hkrime_page_size;
+  if (self->last_num_candidates <= self->page_offset + page_size && !self->last_has_more)
+    return;
   self->page_offset += page_size;
   self->cursor_in_page = 0;
   ibus_rime_engine_update(self);
@@ -459,7 +464,9 @@ static void ibus_rime_engine_candidate_clicked(IBusEngine* engine,
   (void)button;
   (void)state;
   IBusRimeEngine* self = (IBusRimeEngine*)engine;
-  if (!self->session) return;
+  if (!self->focused || self->disabled || !self->lookup_visible) return;
+  if (!self->session || index >= g_hkrime_page_size ||
+      self->page_offset + index >= self->last_num_candidates) return;
   if (hk_session_select_candidate(self->session, self->page_offset + index)) {
     self->page_offset = 0;
     self->cursor_in_page = 0;
@@ -603,16 +610,6 @@ static void ibus_rime_engine_class_init(IBusRimeEngineClass* klass) {
   engine_class->page_down = ibus_rime_engine_page_down;
 }
 
-static gboolean schema_available(const char* id) {
-  if (!g_hk_engine || !id || !*id) return FALSE;
-  uint32_t n = hk_engine_schema_count(g_hk_engine);
-  for (uint32_t i = 0; i < n; ++i) {
-    const char* sid = hk_engine_schema_id(g_hk_engine, i);
-    if (sid && !strcmp(sid, id)) return TRUE;
-  }
-  return FALSE;
-}
-
 static void schema_method(GDBusConnection* connection, const gchar* sender,
                           const gchar* path, const gchar* interface, const gchar* method,
                           GVariant* params, GDBusMethodInvocation* call, gpointer data) {
@@ -637,7 +634,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
   if (!strcmp(method, "Select")) {
     const char* id = NULL;
     g_variant_get(params, "(&s)", &id);
-    if (!schema_available(id)) {
+    if (!hkrime_schema_enabled(id)) {
       g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
                                                     "方案尚未启用或编译");
       return;
@@ -649,6 +646,8 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
         return;
       }
       g_strlcpy(self->current_schema, id, sizeof(self->current_schema));
+      hkrime_apply_preferences(self->session, id);
+      hkrime_remember_schema(id);
       self->page_offset = 0;
       self->cursor_in_page = 0;
       ibus_rime_hide_ui(self);
@@ -660,7 +659,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
   g_dbus_method_invocation_return_value(
       call, g_variant_new("(sbb)", self->current_schema,
                           (flags & HK_FLAG_GRAMMAR) != 0,
-                          (flags & HK_FLAG_NEURAL_LM) != 0));
+                          (flags & HK_FLAG_NEURAL_MANDARIN) != 0));
 }
 
 void ibus_rime_register_schemas(GDBusConnection* bus) {

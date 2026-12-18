@@ -2,6 +2,8 @@
 # Use xvfb-run -a script/test-schemas.sh with deployed Hakka and Rime Ice data.
 set -eu
 cd "$(dirname "$0")/.."
+export engine=${HKRIME_IBUS_ENGINE:-build-hkrime/ibus-engine-rime}
+test -x "$engine"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 data=${1:-${XDG_CONFIG_HOME:-$HOME/.config}/ibus/hkrime}
@@ -35,7 +37,7 @@ daemon=$!
 trap "kill $daemon" EXIT
 for pass in 1 2 3; do
     sleep 1
-    build-hkrime/ibus-engine-rime --ibus &
+    "$engine" --ibus &
     pid=$!
     trap "kill $pid $daemon" EXIT
     /usr/bin/python3 script/test-schemas.py "$pass"

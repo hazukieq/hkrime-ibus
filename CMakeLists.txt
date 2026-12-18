@@ -52,10 +52,12 @@ if(HKRIME_USE_CORE)
     rime_notification.c
     hkrime_core_engine.c
     hkrime_core_settings.c
+    hkrime_core_config.cc
   )
   target_link_libraries(ibus-engine-rime
     ${IBus_LIBRARIES}
     hkrime_core
+    yaml-cpp
     pthread
   )
 else()

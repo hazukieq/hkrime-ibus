@@ -137,7 +137,7 @@ def probe_table():
 
 
 if stage == 1:
-    assert state == ("hakka", True, False)
+    assert state == ("hakka", True, False), state
     assert select("rime_ice") == ("rime_ice", True, False)
     assert select("double_pinyin_flypy") == ("double_pinyin_flypy", True, False)
     assert select("stroke") == ("stroke", False, False)
