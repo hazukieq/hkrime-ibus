@@ -56,21 +56,41 @@ void hkrime_read_preferences(HkEngine* engine) try {
   auto list = get(patch, "schema_list");
   if (!list || !list.IsSequence()) list.reset(get(load("build/default.yaml"), "schema_list"));
   std::vector<std::string> installed;
-  for (uint32_t i = 0; i < hk_engine_schema_count(engine); ++i)
-    installed.emplace_back(hk_engine_schema_id(engine, i));
+  std::vector<std::string> native_installed;
+  for (uint32_t i = 0; i < hk_engine_schema_count(engine); ++i) {
+    const char* sid = hk_engine_schema_id(engine, i);
+    if (!sid || !*sid) continue;
+    const HkDesktopSupport support = hk_engine_schema_desktop_support(engine, i);
+    if (support == HK_DESKTOP_UNSUPPORTED) {
+      g_message("Skipping desktop-unsupported non-26-key schema: %s", sid);
+      continue;
+    }
+    installed.emplace_back(sid);
+    if (support == HK_DESKTOP_NATIVE) native_installed.emplace_back(sid);
+  }
   enabled.clear();
   if (list && list.IsSequence()) {
     for (const auto& item : list) {
       const auto id = get(item, "schema").as<std::string>("");
-      if (std::find(installed.begin(), installed.end(), id) != installed.end())
+      if (std::find(installed.begin(), installed.end(), id) != installed.end() &&
+          std::find(enabled.begin(), enabled.end(), id) == enabled.end())
         enabled.push_back(id);
     }
   } else {
-    enabled = installed;
+    enabled = native_installed.empty() ? installed : native_installed;
   }
   auto id = get(load("user.yaml"), "var/previously_selected_schema").as<std::string>("");
-  if (!hkrime_schema_enabled(id.c_str()))
-    id = enabled.empty() ? "" : enabled.front();
+  if (!hkrime_schema_enabled(id.c_str())) {
+    id.clear();
+    for (const auto& cand : enabled) {
+      if (std::find(native_installed.begin(), native_installed.end(), cand) !=
+          native_installed.end()) {
+        id = cand;
+        break;
+      }
+    }
+    if (id.empty() && !enabled.empty()) id = enabled.front();
+  }
   g_strlcpy(g_hkrime_default_schema, id.c_str(), sizeof(g_hkrime_default_schema));
 } catch (const std::exception&) {
   g_warning("Cannot load desktop input settings");

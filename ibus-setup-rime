@@ -9,6 +9,7 @@ import sys
 import tarfile
 import threading
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -525,28 +526,142 @@ RESOURCE_BADGES = {
 }
 
 
-def schema_info(path: Path) -> tuple[str, str, str, str]:
-    fallback = path.name.removesuffix(".schema.yaml")
+DESKTOP_LAYOUTS = {"qwerty", "physic", "physical", "wubi", "bopomofo", "english"}
+LAYOUT_LABELS = {
+    "12key": "12 键",
+    "9key": "9 键",
+    "qwerty": "26 键",
+    "wubi": "五笔",
+    "stroke": "笔画",
+    "bopomofo": "注音",
+    "english": "英文",
+    "number": "数字",
+    "physic": "物理键盘",
+    "physical": "物理键盘",
+}
+
+
+def read_schema_doc(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    if path.suffix == ".toml":
+        doc = tomllib.loads(raw)
+        if not isinstance(doc, dict):
+            raise ValueError(f"{path.name} 不是有效的 TOML 方案")
+        return doc
+    return read_mapping(path)
+
+
+def discover_schema_paths(schemas_dir: Path) -> list[Path]:
+    if not schemas_dir.is_dir():
+        return []
+    by_id: dict[str, Path] = {}
+    for path in sorted(schemas_dir.glob("*.toml")):
+        if resource_ready(path):
+            by_id[path.stem] = path
+    for path in sorted(schemas_dir.glob("*.schema.yaml")):
+        if resource_ready(path):
+            sid = path.name.removesuffix(".schema.yaml")
+            by_id.setdefault(sid, path)
+    return [by_id[k] for k in sorted(by_id)]
+
+
+def find_schema_path(schemas_dir: Path, key: str) -> Path:
+    toml_path = schemas_dir / f"{key}.toml"
+    if toml_path.is_file():
+        return toml_path
+    return schemas_dir / f"{key}.schema.yaml"
+
+
+def _extract_layouts(doc: dict) -> list[str]:
+    schema = doc.get("schema") if isinstance(doc.get("schema"), dict) else {}
+    raw = schema.get("layouts")
+    if isinstance(raw, list) and raw:
+        return [str(x).strip().lower() for x in raw if str(x).strip()]
+    kb = doc.get("keyboard") if isinstance(doc.get("keyboard"), dict) else {}
+    compat = kb.get("compatible_types")
+    if isinstance(compat, list) and compat:
+        return [str(x).strip().lower() for x in compat if str(x).strip()]
+    kb_type = kb.get("type")
+    if kb_type:
+        return [str(kb_type).strip().lower()]
+    return []
+
+
+def _is_printable_ascii_alphabet(alpha: str) -> bool:
+    return len(alpha) >= 2 and all(0x21 <= ord(ch) <= 0x7E for ch in alpha)
+
+
+def evaluate_desktop_support(doc: dict) -> tuple[str, str, list[str]]:
+    """Mirror hkrime-core SchemaConfig::EvaluateDesktopSupport() for desktop IBus."""
+    schema = doc.get("schema") if isinstance(doc.get("schema"), dict) else {}
+    paradigm = str(schema.get("paradigm") or "").strip().lower()
+    if not paradigm:
+        if isinstance(doc.get("double_pinyin"), dict):
+            paradigm = "double_pinyin"
+        elif isinstance(doc.get("table"), dict):
+            paradigm = "table"
+        else:
+            paradigm = "phonology"
+
+    layouts = _extract_layouts(doc)
+    layout_desc = " / ".join(LAYOUT_LABELS.get(t, t) for t in layouts) if layouts else ""
+
+    if layouts:
+        if any(t in DESKTOP_LAYOUTS for t in layouts):
+            return "native", "", layouts
+        if "number" in layouts:
+            return "unsupported", f"仅支持触屏 {layout_desc} · 桌面端不可用", layouts
+        if paradigm == "table":
+            table = doc.get("table") if isinstance(doc.get("table"), dict) else {}
+            alpha = str(table.get("alphabet") or "")
+            if _is_printable_ascii_alphabet(alpha):
+                keys = "/".join(alpha) if len(alpha) <= 8 else f"{len(alpha)} 键"
+                return "degraded", f"非 26 键（{layout_desc}）· 物理键映射勉强可用（{keys}）", layouts
+            return "unsupported", f"非 26 键（{layout_desc}）· 无法映射物理键盘", layouts
+        return "unsupported", f"仅支持触屏 {layout_desc} · 桌面端不可用", layouts
+
+    if paradigm == "double_pinyin":
+        return "native", "", layouts
+    if paradigm == "table":
+        table = doc.get("table") if isinstance(doc.get("table"), dict) else {}
+        alpha = str(table.get("alphabet") or "")
+        if not _is_printable_ascii_alphabet(alpha):
+            return "unsupported", "码表键位无法在物理键盘输入 · 桌面端不可用", layouts
+        lower_letters = {ch for ch in alpha if "a" <= ch <= "z"}
+        if len(lower_letters) >= 10:
+            return "native", "", layouts
+        keys = "/".join(alpha) if len(alpha) <= 8 else f"{len(alpha)} 键"
+        return "degraded", f"非 26 键码表 · 物理键映射勉强可用（{keys}）", layouts
+    return "native", "", layouts
+
+
+def schema_info(path: Path) -> tuple[str, str, str, str, str, str]:
+    fallback = path.stem if path.suffix == ".toml" else path.name.removesuffix(".schema.yaml")
     try:
-        doc = read_mapping(path)
-    except (OSError, ValueError, yaml.YAMLError):
+        doc = read_schema_doc(path)
+    except (OSError, ValueError, yaml.YAMLError, tomllib.TOMLDecodeError):
         doc = {}
     schema = doc.get("schema")
-    if not isinstance(schema, dict) or not schema.get("schema_id"):
-        return fallback, "", fallback, ""
-    identifier = str(schema["schema_id"])
+    sid = schema.get("id") or schema.get("schema_id") if isinstance(schema, dict) else None
+    if not isinstance(schema, dict) or not sid:
+        return fallback, "", fallback, "", "unsupported", "方案格式无效"
+    identifier = str(sid)
     name = str(schema.get("name") or identifier)
     version = str(schema.get("version") or "")
-    kind = "码表" if isinstance(doc.get("table"), dict) else "其他"
+    paradigm = str(schema.get("paradigm") or "").strip().lower()
+    kind = "码表" if (paradigm == "table" or isinstance(doc.get("table"), dict)) else "其他"
     lexicon = doc.get("lexicon")
     if isinstance(lexicon, dict) and lexicon.get("sentence", True):
-        if isinstance(doc.get("phonology"), dict):
+        if paradigm == "phonology" or isinstance(doc.get("phonology"), dict):
             kind = "音码"
-        elif isinstance(doc.get("double_pinyin"), dict):
+        elif paradigm == "double_pinyin" or isinstance(doc.get("double_pinyin"), dict):
             kind = "双拼"
     if identifier != fallback or "/" in identifier:
         kind = ""
-    return name, version, identifier, kind
+    level, note, _ = evaluate_desktop_support(doc)
+    return name, version, identifier, kind, level, note
 
 
 # v2 translates auto_select and positive code lengths to speller options.
@@ -565,10 +680,15 @@ def table_settings(key, source):
         raise ValueError("方案补丁格式不支持编辑")
     values = _flatten_patch(patch)
     result = {}
+    table_sec = source.get("table") if isinstance(source.get("table"), dict) else {}
     for name, (section, default) in TABLE_KEYS.items():
         table, consumer = "table/" + name, section + "/" + name
-        raw = values.get(table, values.get(consumer, source["table"].get(
-            name, source.get(section, {}).get(name, default))))
+        src_val = table_sec.get(name)
+        if src_val is None and name == "enable_completion":
+            src_val = table_sec.get("completion")
+        if src_val is None:
+            src_val = source.get(section, {}).get(name, default)
+        raw = values.get(table, values.get(consumer, src_val))
         result[name] = max(0, int(raw)) if name == "max_code_length" else str(raw).lower() == "true"
     return result
 
@@ -1005,7 +1125,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _refresh_onboarding_status(self) -> None:
         rime_dir = user_rime_dir()
-        installed = [resource_ready(rime_dir / "schemas" / f"{name}.schema.yaml")
+        installed = [resource_ready(find_schema_path(rime_dir / "schemas", name))
                      for name in ("hakka", "rime_ice")]
         self._schemas_ready = all(installed)
         source = "本地安装包" if find_builtin_schema_bundle() else "从 GitHub 下载"
@@ -1263,6 +1383,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         refresh.connect("clicked", lambda _: self._refresh_schema_page())
         self._schema_group.set_header_suffix(refresh)
         self._schema_rows = {}
+        self._schema_support = {}
         self._schema_widgets = []
         return page
 
@@ -1275,6 +1396,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             self._schema_group.remove(widget)
         self._schema_widgets.clear()
         self._schema_rows.clear()
+        self._schema_support.clear()
         try:
             self._enabled = {entry["schema"] for entry in schema_entries()}
             self._previous = read_mapping(user_rime_dir() / "user.yaml").get("var", {}).get(
@@ -1285,24 +1407,40 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             self._update_schema_rows()
             return
         self._schema_group.set_description("")
-        for name, version, key, kind in self._schemas:
+        for name, version, key, kind, level, note in self._schemas:
             if not kind:
                 continue
-            row = Adw.ActionRow(activatable=True, use_markup=False, title=name,
-                                subtitle=f"{kind} · v{version}" if version else kind)
+            unsupported = level == "unsupported"
+            self._schema_support[key] = (level, note)
+            if unsupported:
+                subtitle = f"{kind} · {note}"
+            elif level == "degraded":
+                subtitle = f"{kind} · {note}"
+            else:
+                subtitle = f"{kind} · v{version}" if version else kind
+            row = Adw.ActionRow(activatable=True, use_markup=False, title=name, subtitle=subtitle)
             row.connect("activated", lambda _, k=key: self._show_detail(k))
-            row.add_prefix(badge(*RESOURCE_BADGES.get(key, (name[0], "azure"))))
+            icon = badge(*RESOURCE_BADGES.get(key, (name[0], "azure")))
+            if unsupported:
+                icon.set_opacity(0.38)
+                row.add_css_class("dim-label")
+            row.add_prefix(icon)
             select = Gtk.Button(label="使用", width_request=70, valign=Gtk.Align.CENTER)
             select.add_css_class("flat")
             select.connect("clicked", lambda _, k=key: self._request_schema(k))
-            toggle = Gtk.Switch(active=self._schema_changes.get(key, key in self._enabled),
-                                valign=Gtk.Align.CENTER, tooltip_text=f"启用{name}")
+            is_active = False if unsupported else self._schema_changes.get(key, key in self._enabled)
+            toggle = Gtk.Switch(
+                active=is_active,
+                sensitive=not unsupported,
+                valign=Gtk.Align.CENTER,
+                tooltip_text=note if unsupported else f"启用{name}",
+            )
             toggle.connect("notify::active", self._toggle_schema, key)
             controls = Gtk.Box(spacing=12)
             controls.append(select)
             controls.append(toggle)
             row.add_suffix(controls)
-            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", opacity=.55))
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", opacity=.35 if unsupported else .55))
             self._schema_group.add(row)
             self._schema_widgets.append(row)
             self._schema_rows[key] = (name, select, toggle)
@@ -1334,11 +1472,12 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _show_detail(self, key):
         name, select, toggle = self._schema_rows[key]
-        _, version, _, kind = next(item for item in self._schemas if item[2] == key)
+        _, version, _, kind, level, note = next(item for item in self._schemas if item[2] == key)
+        unsupported = level == "unsupported"
         try:
-            doc = read_mapping(user_rime_dir() / "schemas" / f"{key}.schema.yaml")
-            options = table_settings(key, doc) if kind == "码表" else {}
-        except (OSError, KeyError, AttributeError, TypeError, ValueError, yaml.YAMLError) as exc:
+            doc = read_schema_doc(find_schema_path(user_rime_dir() / "schemas", key))
+            options = table_settings(key, doc) if (kind == "码表" and not unsupported) else {}
+        except (OSError, KeyError, AttributeError, TypeError, ValueError, yaml.YAMLError, tomllib.TOMLDecodeError) as exc:
             self.add_toast(Adw.Toast.new(f"无法读取方案：{exc}"))
             return
         self._close_detail()
@@ -1352,8 +1491,11 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         actions = Adw.PreferencesGroup()
         page.add(actions)
         summary = Adw.ActionRow(title=name, use_markup=False,
-                                subtitle=f"{kind} · v{version}" if version else kind)
-        summary.add_prefix(badge(*RESOURCE_BADGES.get(key, (name[0], "azure"))))
+                                subtitle=f"{kind} · {note}" if note else (f"{kind} · v{version}" if version else kind))
+        icon = badge(*RESOURCE_BADGES.get(key, (name[0], "azure")))
+        if unsupported:
+            icon.set_opacity(0.4)
+        summary.add_prefix(icon)
         use = Gtk.Button(valign=Gtk.Align.CENTER)
         use.add_css_class("suggested-action")
         use.connect("clicked", lambda _: self._request_schema(key))
@@ -1361,11 +1503,21 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             select.bind_property(prop, use, prop, GObject.BindingFlags.SYNC_CREATE)
         summary.add_suffix(use)
         actions.add(summary)
-        enabled = Adw.SwitchRow(title="启用方案")
+        enabled = Adw.SwitchRow(
+            title="启用方案",
+            subtitle="桌面端已强制禁用：请在 [schema].layouts 中声明 \"qwerty\" 或 \"physic\"" if unsupported else "",
+        )
         toggle.bind_property("active", enabled, "active",
                              GObject.BindingFlags.SYNC_CREATE | GObject.BindingFlags.BIDIRECTIONAL)
         toggle.bind_property("sensitive", enabled, "sensitive", GObject.BindingFlags.SYNC_CREATE)
         actions.add(enabled)
+        if level != "native":
+            compat_row = Adw.ActionRow(
+                title="桌面端兼容性评估",
+                subtitle=note if level == "degraded" else f"{note}（需在 layouts 中加入 qwerty 或 physic）",
+                use_markup=False,
+            )
+            actions.add(compat_row)
         if options:
             options.update(self._table_changes.get(key, {}))
             group = Adw.PreferencesGroup(title="码表输入")
@@ -1386,7 +1538,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             limit.connect("notify::selected", lambda row, _:
                           self._set_table_option(key, "max_code_length", lengths[row.get_selected()]))
             group.add(limit)
-        elif kind in ("音码", "双拼"):
+        elif kind in ("音码", "双拼") and not unsupported:
             group = Adw.PreferencesGroup(title="整句预测")
             page.add(group)
             prefix = f"hkrime/schemas/{key}/"
@@ -1410,14 +1562,18 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         authors = schema.get("author")
         if isinstance(authors, list):
             authors = "、".join(map(str, authors))
-        dictionary = lexicon.get("dictionary")
-        script = {"hans": "简体", "hant": "繁体"}.get(lexicon.get("script"))
+        sources = lexicon.get("sources")
+        if isinstance(sources, list) and sources:
+            dictionary = ", ".join(
+                str(s["file"] if isinstance(s, dict) else s) for s in sources if s
+            )
+        else:
+            dictionary = lexicon.get("dictionary")
+        script = {"hans": "简体", "hant": "繁体"}.get(schema.get("script") or lexicon.get("script"))
         if dictionary and script:
             dictionary = f"{dictionary} · {script}"
-        keyboard = doc.get("keyboard") or {}
-        layouts = keyboard.get("compatible_types") or [keyboard.get("type")]
-        labels = {"12key": "12 键", "9key": "9 键", "qwerty": "26 键", "wubi": "五笔", "stroke": "笔画"}
-        layout = " / ".join(labels.get(k, str(k)) for k in layouts if k)
+        layouts = _extract_layouts(doc)
+        layout = " / ".join(LAYOUT_LABELS.get(k, str(k)) for k in layouts if k)
         for title, value in (("方案标识", key), ("作者", authors), ("词库", dictionary), ("方案键盘", layout)):
             if value:
                 row = Adw.ActionRow(title=title)
@@ -1432,23 +1588,28 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             description.set_subtitle(str(schema["description"]).strip())
             info.add(description)
         guide = Adw.PreferencesGroup(title="使用说明")
-        if options:
+        if kind == "码表" and isinstance(doc.get("table"), dict):
             table = doc["table"]
-            display = table.get("display_xlit", {})
-            pairs = zip(display.get("from", ""), display.get("to", ""))
-            hint = "   ".join(f"{a} → {b}" for a, b in pairs)
+            display_map = table.get("display_map")
+            if isinstance(display_map, dict) and display_map:
+                hint = "   ".join(f"{a} → {b}" for a, b in display_map.items())
+            else:
+                display = table.get("display_xlit", {})
+                pairs = zip(display.get("from", ""), display.get("to", ""))
+                hint = "   ".join(f"{a} → {b}" for a, b in pairs)
             codes = Adw.ActionRow(title="按编码输入，空格确认首选", use_markup=False)
             codes.set_subtitle(hint or str(table.get("alphabet", "")))
             guide.add(codes)
-        elif kind == "双拼":
+        elif kind == "双拼" and isinstance(doc.get("double_pinyin"), dict):
             initials = doc["double_pinyin"].get("initials", {})
             guide.add(Adw.ActionRow(title="先输入声母键，再输入韵母键", use_markup=False,
                 subtitle="   ".join(f"{a} → {b}" for a, b in initials.items()) if isinstance(initials, dict) else ""))
-        elif kind == "音码":
+        elif kind == "音码" and isinstance(doc.get("phonology"), dict):
             phonology = doc["phonology"]
-            for title, values in (("组合声母", phonology.get("initials", {}).get("multigraphs")),
-                                  ("韵尾", phonology.get("finals", {}).get("codas")),
-                                  ("后缀", phonology.get("finals", {}).get("suffix_only"))):
+            mg = phonology.get("multigraph_initials") or phonology.get("initials", {}).get("multigraphs")
+            codas = phonology.get("codas") or phonology.get("finals", {}).get("codas")
+            suf = phonology.get("suffix_only") or phonology.get("finals", {}).get("suffix_only")
+            for title, values in (("组合声母", mg), ("韵尾", codas), ("后缀", suf)):
                 if values:
                     guide.add(Adw.ActionRow(title=title, subtitle=" / ".join(map(str, values)), use_markup=False))
         page.add(guide)
@@ -1458,6 +1619,11 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._set_dirty(True)
 
     def _toggle_schema(self, toggle, _, key):
+        level, _ = self._schema_support.get(key, ("native", ""))
+        if level == "unsupported":
+            if toggle.get_active():
+                toggle.set_active(False)
+            return
         if toggle.get_active() == (key in self._enabled):
             self._schema_changes.pop(key, None)
         else:
@@ -1470,10 +1636,22 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._schema_caption.set_label("正在使用" if self._active_schema else "上次使用")
         self._schema_title.set_label(self._schema_rows[current][0] if current in self._schema_rows
                                      else current or "未选择方案")
-        count = sum(toggle.get_active() for _, _, toggle in self._schema_rows.values())
+        count = sum(
+            toggle.get_active()
+            for key, (_, _, toggle) in self._schema_rows.items()
+            if self._schema_support.get(key, ("native", ""))[0] != "unsupported"
+        )
         self._schema_note.set_label(f"已选 {count} 项 · 应用后生效" if self._schema_changes
                                     else f"已启用 {count} 个方案")
         for key, (_, select, toggle) in self._schema_rows.items():
+            level, _ = self._schema_support.get(key, ("native", ""))
+            if level == "unsupported":
+                if toggle.get_active():
+                    toggle.set_active(False)
+                toggle.set_sensitive(False)
+                select.set_visible(False)
+                select.set_sensitive(False)
+                continue
             active = key == self._active_schema
             enabled = toggle.get_active()
             toggle.set_sensitive(not self._schema_pending and not active and (not enabled or count > 1))
@@ -1616,8 +1794,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _refresh_general_info(self) -> None:
         rime_dir = user_rime_dir()
-        self._schemas = [schema_info(path) for path in sorted((rime_dir / "schemas").glob("*.schema.yaml"))
-                   if resource_ready(path)]
+        self._schemas = [schema_info(path) for path in discover_schema_paths(rime_dir / "schemas")]
         self._populate_schemas()
         schemas = [item[:3] for item in self._schemas]
         models = [model_info(path) for path in sorted((rime_dir / "models").glob("*"))
