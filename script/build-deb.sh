@@ -37,6 +37,7 @@ install -Dm 755 "${ROOT_DIR}/ibus-setup-rime" "${STAGE}/usr/lib/ibus-rime/ibus-s
 install -Dm 644 "${ROOT_DIR}/build-core/rime.xml" "${STAGE}/usr/share/ibus/component/rime.xml"
 install -Dm 644 "${ROOT_DIR}/ibus-setup-rime.desktop" "${STAGE}/usr/share/applications/ibus-setup-rime.desktop"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/hkrime.svg"
+install -Dm 644 "${ROOT_DIR}/icons/hkrime-symbolic.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/hkrime-symbolic.svg"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime.png" "${STAGE}/usr/share/icons/hicolor/256x256/apps/hkrime.png"
 install -Dm 644 "${BUNDLE_FILE}" "${STAGE}/usr/share/hkrime-ibus/hkrime-builtin-schemas.tar.xz"
 

@@ -1,3 +1,14 @@
+/* Align GNOME Shell notification header icon & title cleanly */
+.message .message-header .message-source-icon {
+  icon-size: 16px;
+}
+
+.message .message-header .message-header-content {
+  min-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
 /* macOS Squirrel-inspired floating card geometry + Android hkrime ThemeTokens */
 .candidate-popup-boxpointer.hkrime-popup {
   -arrow-background-color: transparent;

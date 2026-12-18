@@ -48,16 +48,16 @@ static void bus_ready(GObject *source, GAsyncResult *result, gpointer data) {
   const char *title = failed ? "输入法更新失败" :
                       working ? "正在更新输入法…" : "输入法已就绪";
   const char *body = failed ? "请检查方案和词典配置后重试。" :
-                     working ? "正在处理配置和用户数据，请稍候。" : "";
+                     working ? "正在处理配置和用户数据，请稍候。" :
+                     "方案与词典配置已生效。";
   GVariantBuilder hints;
   g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
-  g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("ibus-setup-rime"));
   g_variant_builder_add(&hints, "{sv}", "urgency", g_variant_new_byte(working ? 0 : 1));
   g_variant_builder_add(&hints, "{sv}", "transient", g_variant_new_boolean(!failed));
   g_variant_builder_add(&hints, "{sv}", "suppress-sound", g_variant_new_boolean(!failed));
   g_dbus_connection_call(bus, NOTIFICATIONS, "/org/freedesktop/Notifications",
       NOTIFICATIONS, "Notify",
-      g_variant_new("(susssasa{sv}i)", "hkrime", progress_id, "hkrime",
+      g_variant_new("(susssasa{sv}i)", "HKRIME", progress_id, "hkrime-symbolic",
                     title, body, NULL, &hints, failed ? -1 : working ? 8000 : 2000),
       G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL,
       sent, GINT_TO_POINTER(latest));
