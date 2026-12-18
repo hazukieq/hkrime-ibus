@@ -45,6 +45,7 @@ if(HKRIME_USE_CORE)
   include_directories(
     "${CMAKE_CURRENT_BINARY_DIR}"
     "${HKRIME_CORE_DIR}/include"
+    "${HKRIME_CORE_DIR}/third_party"
   )
 
   add_executable(ibus-engine-rime
@@ -57,7 +58,6 @@ if(HKRIME_USE_CORE)
   target_link_libraries(ibus-engine-rime
     ${IBus_LIBRARIES}
     hkrime_core
-    yaml-cpp
     pthread
   )
 else()
@@ -135,4 +135,6 @@ install(DIRECTORY icons DESTINATION "${CMAKE_INSTALL_DATADIR}/ibus-rime" FILES_M
 install(FILES icons/hkrime.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
 install(FILES icons/hkrime.png DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps")
 install(FILES ibus-setup-rime.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
-install(FILES ibus_rime.yaml DESTINATION "${RIME_DATA_DIR}")
+if(NOT HKRIME_USE_CORE)
+  install(FILES ibus_rime.yaml DESTINATION "${RIME_DATA_DIR}")
+endif()

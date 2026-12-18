@@ -1,144 +1,211 @@
-// Desktop compatibility with the YAML files written by ibus-setup-rime.
-// Engine schema compilation and dictionary data stay in the Core TOML path.
+// Pure-TOML desktop configuration for hkrime-ibus (zero yaml-cpp dependency).
+// Reads ~/.config/ibus/hkrime/config.toml and state.toml via bundled toml.hpp.
 #include "hkrime_core_config.h"
-#include <yaml-cpp/yaml.h>
+
 #include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
-namespace {
-std::vector<std::string> enabled;
-YAML::Node prefs;
+#define TOML_EXCEPTIONS 0
+#include "toml.hpp"
 
-std::string path(const std::string& name) {
+namespace {
+
+std::vector<std::string> g_enabled;
+toml::table g_config;
+
+std::string ConfigPath(const char* name) {
   return std::string(g_get_user_config_dir()) + "/ibus/hkrime/" + name;
 }
 
-YAML::Node load(const std::string& name) {
-  const auto file = path(name);
+toml::table LoadToml(const char* name) {
+  const std::string file = ConfigPath(name);
   if (!g_file_test(file.c_str(), G_FILE_TEST_EXISTS)) return {};
-  try {
-    return YAML::LoadFile(file);
-  } catch (const YAML::Exception&) {
-    g_warning("Cannot parse input method preferences");
+  toml::parse_result res = toml::parse_file(file);
+  if (!res) {
+    g_warning("Cannot parse %s: %.*s", name,
+              static_cast<int>(res.error().description().size()),
+              res.error().description().data());
     return {};
   }
+  return std::move(res.table());
 }
 
-// Accept both slash keys and nested mappings, including YAML flow style.
-YAML::Node get(const YAML::Node& node, const std::string& key) {
-  if (!node || !node.IsMap()) return YAML::Node(YAML::NodeType::Undefined);
-  if (node[key].IsDefined()) return node[key];
-  const auto slash = key.find('/');
-  if (slash == std::string::npos) return YAML::Node(YAML::NodeType::Undefined);
-  return get(node[key.substr(0, slash)], key.substr(slash + 1));
+const toml::table* GetSubTable(const toml::table& root, const char* key) {
+  return root[key].as_table();
 }
 
-int tableBool(const YAML::Node& patch, const char* key, const char* fallback) {
-  const auto value = get(patch, key);
-  const auto option = value && value.IsScalar() ? value : get(patch, fallback);
-  if (!option || !option.IsScalar()) return -1;
-  bool b;
-  return YAML::convert<bool>::decode(option, b) ? int(b) : -1;
+const toml::table* GetSchemaTable(const toml::table& root, const char* id) {
+  if (!id || !*id) return nullptr;
+  const toml::table* schemas = GetSubTable(root, "schemas");
+  return schemas ? (*schemas)[id].as_table() : nullptr;
 }
+
+std::optional<bool> GetBool(const toml::table* tbl, const char* key) {
+  if (!tbl) return std::nullopt;
+  return (*tbl)[key].value<bool>();
+}
+
+std::optional<int64_t> GetInt(const toml::table* tbl, const char* key) {
+  if (!tbl) return std::nullopt;
+  return (*tbl)[key].value<int64_t>();
+}
+
+std::optional<std::string> GetString(const toml::table* tbl, const char* key) {
+  if (!tbl) return std::nullopt;
+  return (*tbl)[key].value<std::string>();
+}
+
+int OptionalTriState(std::optional<bool> v) {
+  if (!v.has_value()) return -1;
+  return *v ? 1 : 0;
+}
+
+std::string EscapeTomlString(const char* s) {
+  std::string out;
+  if (!s) return out;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+    if (*p == '\\') out += "\\\\";
+    else if (*p == '"') out += "\\\"";
+    else if (*p == '\n') out += "\\n";
+    else if (*p == '\r') out += "\\r";
+    else if (*p == '\t') out += "\\t";
+    else if (*p >= 0x20) out.push_back(static_cast<char>(*p));
+  }
+  return out;
+}
+
 }  // namespace
 
-void hkrime_read_preferences(HkEngine* engine) try {
-  prefs.reset(get(load("ibus_rime.custom.yaml"), "patch"));
-  for (const char* key : {"color_scheme", "horizontal", "inline_preedit",
-                          "preedit_style", "cursor_type"}) {
-    const auto value = get(prefs, std::string("style/") + key);
-    if (value && value.IsScalar()) hkrime_set_style(key, value.Scalar().c_str());
+void hkrime_read_preferences(HkEngine* engine) {
+  g_config = LoadToml("config.toml");
+
+  if (const toml::table* style = GetSubTable(g_config, "style")) {
+    if (auto v = GetString(style, "color_scheme")) {
+      hkrime_set_style("color_scheme", v->c_str());
+    }
+    if (auto v = GetBool(style, "horizontal")) {
+      hkrime_set_style("horizontal", *v ? "true" : "false");
+    }
+    if (auto v = GetBool(style, "inline_preedit")) {
+      hkrime_set_style("inline_preedit", *v ? "true" : "false");
+    }
+    if (auto v = GetString(style, "preedit_style")) {
+      hkrime_set_style("preedit_style", v->c_str());
+    }
+    if (auto v = GetString(style, "cursor_type")) {
+      hkrime_set_style("cursor_type", v->c_str());
+    }
   }
-  const auto patch = get(load("default.custom.yaml"), "patch");
-  const int page = get(patch, "menu/page_size").as<int>(get(patch, "page_size").as<int>(5));
-  g_hkrime_page_size = (page >= 3 && page <= 9) ? page : 5;
-  auto list = get(patch, "schema_list");
-  if (!list || !list.IsSequence()) list.reset(get(load("build/default.yaml"), "schema_list"));
+
+  const toml::table* menu = GetSubTable(g_config, "menu");
+  const int64_t page = GetInt(menu, "page_size").value_or(5);
+  g_hkrime_page_size = (page >= 3 && page <= 9) ? static_cast<guint>(page) : 5;
+
   std::vector<std::string> installed;
   std::vector<std::string> native_installed;
-  for (uint32_t i = 0; i < hk_engine_schema_count(engine); ++i) {
-    const char* sid = hk_engine_schema_id(engine, i);
-    if (!sid || !*sid) continue;
-    const HkDesktopSupport support = hk_engine_schema_desktop_support(engine, i);
-    if (support == HK_DESKTOP_UNSUPPORTED) {
-      g_message("Skipping desktop-unsupported non-26-key schema: %s", sid);
-      continue;
+  if (engine) {
+    for (uint32_t i = 0; i < hk_engine_schema_count(engine); ++i) {
+      const char* sid = hk_engine_schema_id(engine, i);
+      if (!sid || !*sid) continue;
+      const HkDesktopSupport support = hk_engine_schema_desktop_support(engine, i);
+      if (support == HK_DESKTOP_UNSUPPORTED) {
+        g_message("Skipping desktop-unsupported non-26-key schema: %s", sid);
+        continue;
+      }
+      installed.emplace_back(sid);
+      if (support == HK_DESKTOP_NATIVE) native_installed.emplace_back(sid);
     }
-    installed.emplace_back(sid);
-    if (support == HK_DESKTOP_NATIVE) native_installed.emplace_back(sid);
   }
-  enabled.clear();
-  if (list && list.IsSequence()) {
-    for (const auto& item : list) {
-      const auto id = get(item, "schema").as<std::string>("");
-      if (std::find(installed.begin(), installed.end(), id) != installed.end() &&
-          std::find(enabled.begin(), enabled.end(), id) == enabled.end())
-        enabled.push_back(id);
+
+  g_enabled.clear();
+  if (menu) {
+    if (const toml::array* list = (*menu)["schemas"].as_array()) {
+      for (const auto& elem : *list) {
+        auto sid = elem.value<std::string>();
+        if (!sid || sid->empty()) continue;
+        if (std::find(installed.begin(), installed.end(), *sid) != installed.end() &&
+            std::find(g_enabled.begin(), g_enabled.end(), *sid) == g_enabled.end()) {
+          g_enabled.push_back(*sid);
+        }
+      }
     }
-  } else {
-    enabled = native_installed.empty() ? installed : native_installed;
   }
-  auto id = get(load("user.yaml"), "var/previously_selected_schema").as<std::string>("");
-  if (!hkrime_schema_enabled(id.c_str())) {
-    id.clear();
-    for (const auto& cand : enabled) {
+  if (g_enabled.empty()) {
+    g_enabled = native_installed.empty() ? installed : native_installed;
+  }
+
+  const toml::table state = LoadToml("state.toml");
+  std::string active = GetString(&state, "previously_selected_schema").value_or("");
+  if (!hkrime_schema_enabled(active.c_str())) {
+    active.clear();
+    for (const auto& cand : g_enabled) {
       if (std::find(native_installed.begin(), native_installed.end(), cand) !=
           native_installed.end()) {
-        id = cand;
+        active = cand;
         break;
       }
     }
-    if (id.empty() && !enabled.empty()) id = enabled.front();
+    if (active.empty() && !g_enabled.empty()) active = g_enabled.front();
   }
-  g_strlcpy(g_hkrime_default_schema, id.c_str(), sizeof(g_hkrime_default_schema));
-} catch (const std::exception&) {
-  g_warning("Cannot load desktop input settings");
+  g_strlcpy(g_hkrime_default_schema, active.c_str(), sizeof(g_hkrime_default_schema));
 }
 
 gboolean hkrime_schema_enabled(const char* id) {
-  return id && *id && std::find(enabled.begin(), enabled.end(), id) != enabled.end();
+  return id && *id &&
+         std::find(g_enabled.begin(), g_enabled.end(), id) != g_enabled.end();
 }
 
-void hkrime_apply_preferences(HkSession* session, const char* id) try {
+void hkrime_apply_preferences(HkSession* session, const char* id) {
+  if (!session) return;
   const bool sentence = hk_session_supports_sentences(session);
-  const auto prefix = std::string("hkrime/schemas/") + id + "/";
-  const bool grammar = get(prefs, prefix + "grammar").as<bool>(
-      get(prefs, "hkrime/grammar").as<bool>(true));
-  const bool mandarin = get(prefs, prefix + "neural_mandarin").as<bool>(false);
-  const uint32_t mask = HK_FLAG_GRAMMAR | HK_FLAG_NEURAL_MANDARIN | HK_FLAG_NEURAL_LEARNING;
+  const toml::table* hk = GetSubTable(g_config, "hkrime");
+  const toml::table* per_schema = GetSchemaTable(g_config, id);
+
+  const bool global_grammar = GetBool(hk, "grammar").value_or(true);
+  const bool grammar = GetBool(per_schema, "grammar").value_or(global_grammar);
+  const bool mandarin = GetBool(per_schema, "neural_mandarin").value_or(false);
+  const bool traditional = GetBool(hk, "traditional").value_or(false);
+  const bool emoji = GetBool(hk, "emoji").value_or(true);
+  const bool kaomoji = GetBool(hk, "ywz").value_or(true);
+  const bool custom_phrase = GetBool(hk, "custom_phrase").value_or(true);
+
+  const uint32_t mask = HK_FLAG_GRAMMAR | HK_FLAG_NEURAL_MANDARIN |
+                        HK_FLAG_NEURAL_LEARNING | HK_FLAG_TRADITIONAL |
+                        HK_FLAG_EMOJI | HK_FLAG_KAOMOJI | HK_FLAG_CUSTOM_PHRASE;
   uint32_t flags = 0;
+  if (traditional) flags |= HK_FLAG_TRADITIONAL;
+  if (emoji) flags |= HK_FLAG_EMOJI;
+  if (kaomoji) flags |= HK_FLAG_KAOMOJI;
+  if (custom_phrase) flags |= HK_FLAG_CUSTOM_PHRASE;
   if (sentence) {
     flags |= HK_FLAG_NEURAL_LEARNING;
     if (grammar) flags |= HK_FLAG_GRAMMAR;
     if (mandarin) flags |= HK_FLAG_NEURAL_MANDARIN;
   }
   hk_session_set_flags(session, mask, flags);
-  if (!sentence) {
-    const auto patch = get(load(std::string(id) + ".custom.yaml"), "patch");
-    int length = get(patch, "table/max_code_length").as<int>(
-        get(patch, "speller/max_code_length").as<int>(-1));
-    hk_session_set_table_options(session, length,
-        tableBool(patch, "table/auto_select", "speller/auto_select"),
-        tableBool(patch, "table/enable_completion", "translator/enable_completion"));
+
+  if (!sentence && per_schema) {
+    const int64_t len = GetInt(per_schema, "max_code_length").value_or(-1);
+    const int auto_sel = OptionalTriState(GetBool(per_schema, "auto_select"));
+    auto comp = GetBool(per_schema, "completion");
+    if (!comp.has_value()) comp = GetBool(per_schema, "enable_completion");
+    hk_session_set_table_options(session, static_cast<int>(len), auto_sel,
+                                 OptionalTriState(comp));
   }
-} catch (const std::exception&) {
-  g_warning("Cannot apply input schema settings");
 }
 
-void hkrime_remember_schema(const char* id) try {
+void hkrime_remember_schema(const char* id) {
+  if (!id || !*id) return;
   g_strlcpy(g_hkrime_default_schema, id, sizeof(g_hkrime_default_schema));
-  const auto file = path("user.yaml");
-  YAML::Node doc;
-  if (g_file_test(file.c_str(), G_FILE_TEST_EXISTS)) {
-    doc = YAML::LoadFile(file);
-    if (!doc.IsMap()) return;
+  const std::string file = ConfigPath("state.toml");
+  const std::string data =
+      "previously_selected_schema = \"" + EscapeTomlString(id) + "\"\n";
+  if (!g_file_set_contents_full(file.c_str(), data.data(),
+                                static_cast<gssize>(data.size()),
+                                G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr)) {
+    g_warning("Cannot save state.toml");
   }
-  doc["var"]["previously_selected_schema"] = id;
-  const auto data = YAML::Dump(doc);
-  if (!g_file_set_contents_full(file.c_str(), data.data(), data.size(),
-                                G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr))
-    g_warning("Cannot save active schema");
-} catch (const std::exception&) {
-  g_warning("Cannot update user.yaml");
 }

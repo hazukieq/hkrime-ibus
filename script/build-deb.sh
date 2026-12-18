@@ -14,27 +14,27 @@ STAGE="$(mktemp -d /tmp/hkrime-ibus-deb.XXXXXX)"
 chmod 0755 "${STAGE}"
 trap 'rm -rf "${STAGE}"' EXIT
 
-# Ensure release binary and rime.xml are up to date
-cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build" \
+# Ensure release binary and rime.xml are up to date (zero-YAML hkrime-core)
+cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build-core" \
+  -DHKRIME_USE_CORE=ON \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_INSTALL_LIBEXECDIR=/usr/lib
-cmake --build "${ROOT_DIR}/build" -j"$(nproc)"
+cmake --build "${ROOT_DIR}/build-core" -j"$(nproc)"
 
-# Build clean built-in schema bundle (hakka + rime_ice + dicts + assoc + conv, zero personal data)
+# Build clean built-in schema bundle (TOML schemas + TSV dicts + assoc + conv, zero personal data)
 if [ ! -f "${HKRIME_ASSETS_DIR}/schemas/hakka.toml" ] || \
    [ ! -f "${HKRIME_ASSETS_DIR}/schemas/rime_ice.toml" ]; then
   echo "ERROR: Missing hakka/rime_ice assets in HKRIME_ASSETS_DIR=${HKRIME_ASSETS_DIR}" >&2
   exit 1
 fi
-tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" default.yaml schemas dicts assoc conv
+tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" schemas dicts assoc conv
 
-# Stage only runtime files (exclude static librime.a / headers from subproject)
-install -Dm 755 "${ROOT_DIR}/build/ibus-engine-rime" "${STAGE}/usr/lib/ibus-rime/ibus-engine-rime"
+# Stage runtime files only
+install -Dm 755 "${ROOT_DIR}/build-core/ibus-engine-rime" "${STAGE}/usr/lib/ibus-rime/ibus-engine-rime"
 strip --strip-unneeded "${STAGE}/usr/lib/ibus-rime/ibus-engine-rime"
 install -Dm 755 "${ROOT_DIR}/ibus-setup-rime" "${STAGE}/usr/lib/ibus-rime/ibus-setup-rime"
-install -Dm 644 "${ROOT_DIR}/build/rime.xml" "${STAGE}/usr/share/ibus/component/rime.xml"
-install -Dm 644 "${ROOT_DIR}/ibus_rime.yaml" "${STAGE}/usr/share/rime-data/ibus_rime.yaml"
+install -Dm 644 "${ROOT_DIR}/build-core/rime.xml" "${STAGE}/usr/share/ibus/component/rime.xml"
 install -Dm 644 "${ROOT_DIR}/ibus-setup-rime.desktop" "${STAGE}/usr/share/applications/ibus-setup-rime.desktop"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/hkrime.svg"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime.png" "${STAGE}/usr/share/icons/hicolor/256x256/apps/hkrime.png"
@@ -60,7 +60,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: ibus, libibus-1.0-5, libgoogle-glog0v6t64 | libgoogle-glog0v6, libyaml-cpp0.8, libmarisa0, libopencc1.1, libboost-regex1.74.0, python3, python3-gi, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1
+Depends: ibus, libibus-1.0-5, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
 Conflicts: ibus-rime
 Replaces: ibus-rime
 Provides: ibus-rime
@@ -68,11 +68,11 @@ Maintainer: hazukieq <hazukie@qq.com>
 Homepage: https://github.com/hazukieq/hkrime-ibus
 Description: Linux IBus desktop frontend for hkrime
  Official Linux desktop (IBus / GNOME) adaptation of hkrime.
- Statically links customized librime 1.17.0 (v2 declarative schemas, ONCT
- decoder, binary userdb, KenLM & INT8 NeuralLM sentence rescoring), bundled
- with built-in Hakka (hakka) & Rime Ice (rime_ice) schemas, a native
- GTK4/Libadwaita onboarding & preferences dialog (ibus-setup-rime), and a
- macOS-inspired GNOME Shell candidate popup theme extension.
+ Powered by the zero-dependency C++17 hkrime-core engine (native TOML schemas,
+ TSV/mmap .hkdict dictionaries, .hkudb user dictionary, KenLM & INT8 GRU neural
+ sentence rescoring), bundled with built-in Hakka & Rime Ice schemas, a native
+ GTK4/Libadwaita preferences dialog (ibus-setup-rime), and a GNOME Shell
+ candidate popup theme extension.
 EOF
 
 cat > "${STAGE}/DEBIAN/postinst" <<'EOF'

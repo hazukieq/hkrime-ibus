@@ -3,6 +3,7 @@
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,6 @@ import urllib.request
 from pathlib import Path
 
 import gi
-import yaml
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -58,12 +58,12 @@ def user_rime_dir() -> Path:
     return base / "ibus" / "hkrime"
 
 
-def custom_yaml_path() -> Path:
-    return user_rime_dir() / "ibus_rime.custom.yaml"
+def config_toml_path() -> Path:
+    return user_rime_dir() / "config.toml"
 
 
-def default_custom_yaml_path() -> Path:
-    return user_rime_dir() / "default.custom.yaml"
+def state_toml_path() -> Path:
+    return user_rime_dir() / "state.toml"
 
 
 def find_builtin_schema_bundle() -> Path | None:
@@ -73,117 +73,199 @@ def find_builtin_schema_bundle() -> Path | None:
     return None
 
 
-def load_page_size(default: int = 5) -> int:
-    for path in (default_custom_yaml_path(), user_rime_dir() / "build" / "default.yaml"):
-        if not path.is_file():
-            continue
-        try:
-            with path.open("r", encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-            if not isinstance(data, dict):
+_BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(key: str) -> str:
+    if _BARE_TOML_KEY.match(key):
+        return key
+    return _toml_str(key)
+
+
+def _toml_str(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    return _toml_str(str(value))
+
+
+def dump_toml(doc: dict) -> str:
+    """Serialize a nested dict into clean TOML without external dependencies."""
+    lines: list[str] = []
+
+    def emit_table(node: dict, prefix: list[str]) -> None:
+        scalars: list[tuple[str, object]] = []
+        subtables: list[tuple[str, dict]] = []
+        for k, v in node.items():
+            if v is None:
                 continue
-            patch = data.get("patch") if isinstance(data.get("patch"), dict) else data
-            if "menu/page_size" in patch:
-                return max(3, min(10, int(patch["menu/page_size"])))
-            menu = patch.get("menu")
-            if isinstance(menu, dict) and "page_size" in menu:
-                return max(3, min(10, int(menu["page_size"])))
-        except Exception:
-            pass
-    return default
+            if isinstance(v, dict):
+                subtables.append((str(k), v))
+            else:
+                scalars.append((str(k), v))
+        if prefix and scalars:
+            if lines:
+                lines.append("")
+            header = ".".join(_toml_key(p) for p in prefix)
+            lines.append(f"[{header}]")
+        for k, v in scalars:
+            lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
+        for k, sub in subtables:
+            emit_table(sub, prefix + [k])
+
+    emit_table(doc, [])
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
-def read_mapping(path: Path) -> dict:
+def read_toml_file(path: Path) -> dict:
     if not path.is_file():
         return {}
-    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict):
-        raise ValueError(f"{path.name} 不是有效的配置文件")
+        raise ValueError(f"{path.name} 不是有效的 TOML 配置文件")
     return doc
 
 
+def write_toml_file(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".toml.tmp")
+    tmp.write_text(dump_toml(doc), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_page_size(default: int = 5) -> int:
+    try:
+        doc = read_toml_file(config_toml_path())
+        menu = doc.get("menu")
+        if isinstance(menu, dict) and "page_size" in menu:
+            return max(3, min(9, int(menu["page_size"])))
+    except Exception:
+        pass
+    return default
+
+
 def schema_entries() -> list[dict]:
-    patch = read_mapping(default_custom_yaml_path()).get("patch", {})
-    entries = patch.get("schema_list")
+    doc = read_toml_file(config_toml_path())
+    menu = doc.get("menu") if isinstance(doc.get("menu"), dict) else {}
+    entries = menu.get("schemas")
     if entries is None:
-        for path in (user_rime_dir() / "build/default.yaml", user_rime_dir() / "default.yaml"):
-            entries = read_mapping(path).get("schema_list")
-            if entries is not None:
-                break
-    if entries is None:
-        return []
-    if not isinstance(entries, list) or not all(
-        isinstance(entry, dict) and isinstance(entry.get("schema"), str) for entry in entries
-    ):
-        raise ValueError("无法读取 schema_list，请检查方案配置")
-    return entries
+        # Default to all desktop-usable installed TOML schemas (native preferred)
+        native: list[str] = []
+        usable: list[str] = []
+        for path in discover_schema_paths(user_rime_dir() / "schemas"):
+            _, _, sid, kind, level, _ = schema_info(path)
+            if not kind or level == "unsupported":
+                continue
+            usable.append(sid)
+            if level == "native":
+                native.append(sid)
+        return [{"schema": sid} for sid in (native or usable)]
+    if not isinstance(entries, list) or not all(isinstance(sid, str) and sid for sid in entries):
+        raise ValueError("无法读取 [menu].schemas，请检查 config.toml")
+    return [{"schema": sid} for sid in entries]
 
 
 def save_defaults(page_size: int | None, changes: dict[str, bool]) -> None:
-    path = default_custom_yaml_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    doc = read_mapping(path)
-    patch = doc.setdefault("patch", {})
+    path = config_toml_path()
+    doc = read_toml_file(path)
+    menu = doc.get("menu")
+    if not isinstance(menu, dict):
+        menu = {}
+        doc["menu"] = menu
     if changes:
-        entries = [entry for entry in schema_entries() if changes.get(entry["schema"], True)]
-        existing = {entry["schema"] for entry in entries}
-        entries.extend({"schema": key} for key, enabled in changes.items() if enabled and key not in existing)
+        entries = [entry["schema"] for entry in schema_entries() if changes.get(entry["schema"], True)]
+        existing = set(entries)
+        entries.extend(key for key, enabled in changes.items() if enabled and key not in existing)
         if not entries:
             raise ValueError("至少保留一个输入方案")
-        patch["schema_list"] = entries
+        menu["schemas"] = entries
     if page_size is not None:
-        patch["menu/page_size"] = max(3, min(10, int(page_size)))
-    tmp = path.with_suffix(".yaml.tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(doc, f, allow_unicode=True, sort_keys=False)
-    tmp.replace(path)
-
-
-def _flatten_patch(raw: dict) -> dict:
-    """Flatten legacy nested dicts (e.g. style: {horizontal: false}) into Rime slash keys."""
-    flat: dict = {}
-    nested_items: list[tuple[str, dict]] = []
-    for k, v in raw.items():
-        if isinstance(v, dict):
-            nested_items.append((str(k), v))
-        else:
-            flat[str(k)] = v
-
-    def walk(prefix: str, node: dict) -> None:
-        for k, v in node.items():
-            path = f"{prefix}/{k}"
-            if isinstance(v, dict):
-                walk(path, v)
-            elif path not in flat:
-                flat[path] = v
-
-    for k, v in nested_items:
-        walk(k, v)
-    return flat
+        menu["page_size"] = max(3, min(9, int(page_size)))
+    write_toml_file(path, doc)
 
 
 def load_patch() -> dict:
-    path = custom_yaml_path()
+    path = config_toml_path()
     if not path.is_file():
         return {}
     try:
-        with path.open("r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        if isinstance(data, dict) and isinstance(data.get("patch"), dict):
-            return _flatten_patch(data["patch"])
+        doc = read_toml_file(path)
     except Exception as exc:
         print(f"ibus-setup-rime: failed reading {path}: {exc}", file=sys.stderr)
-    return {}
+        return {}
+    flat: dict = {}
+    style = doc.get("style")
+    if isinstance(style, dict):
+        for k, v in style.items():
+            if not isinstance(v, dict):
+                flat[f"style/{k}"] = v
+    hk = doc.get("hkrime")
+    if isinstance(hk, dict):
+        for k, v in hk.items():
+            if not isinstance(v, dict):
+                flat[f"hkrime/{k}"] = v
+    schemas = doc.get("schemas")
+    if isinstance(schemas, dict):
+        for sid, sec in schemas.items():
+            if not isinstance(sec, dict):
+                continue
+            for k in ("grammar", "neural_mandarin"):
+                if k in sec:
+                    flat[f"hkrime/schemas/{sid}/{k}"] = sec[k]
+    return flat
 
 
 def save_patch(patch: dict) -> None:
-    path = custom_yaml_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    doc = {"patch": patch}
-    tmp = path.with_suffix(".yaml.tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(doc, f, allow_unicode=True, sort_keys=True)
-    tmp.replace(path)
+    path = config_toml_path()
+    doc = read_toml_file(path)
+    style = doc.get("style") if isinstance(doc.get("style"), dict) else {}
+    hk = doc.get("hkrime") if isinstance(doc.get("hkrime"), dict) else {}
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+
+    # Clear color_scheme if user reverted to system theme
+    if "style/color_scheme" not in patch:
+        style.pop("color_scheme", None)
+
+    for key, value in sorted(patch.items()):
+        if key.startswith("style/"):
+            style[key[len("style/"):]] = value
+        elif key.startswith("hkrime/schemas/"):
+            parts = key.split("/", 3)
+            if len(parts) == 4:
+                _, _, sid, opt = parts
+                sec = schemas.get(sid) if isinstance(schemas.get(sid), dict) else {}
+                sec[opt] = value
+                schemas[sid] = sec
+        elif key.startswith("hkrime/"):
+            hk[key[len("hkrime/"):]] = value
+
+    if style:
+        doc["style"] = style
+    else:
+        doc.pop("style", None)
+    if hk:
+        doc["hkrime"] = hk
+    if schemas:
+        doc["schemas"] = schemas
+    write_toml_file(path, doc)
 
 
 def read_bool(patch: dict, key: str, default: bool) -> bool:
@@ -266,9 +348,8 @@ def extract_schema_bundle(tar_path: Path, target_dir: Path) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     preserve_if_exists = {
         "dicts/custom_phrase.tsv",
-        "dicts/custom_phrase.txt",
-        "default.custom.yaml",
-        "ibus_rime.custom.yaml",
+        "config.toml",
+        "state.toml",
     }
     resolved_target = target_dir.resolve()
     with tarfile.open(tar_path, "r:xz") as tf:
@@ -544,34 +625,20 @@ LAYOUT_LABELS = {
 def read_schema_doc(path: Path) -> dict:
     if not path.is_file():
         return {}
-    raw = path.read_text(encoding="utf-8")
-    if path.suffix == ".toml":
-        doc = tomllib.loads(raw)
-        if not isinstance(doc, dict):
-            raise ValueError(f"{path.name} 不是有效的 TOML 方案")
-        return doc
-    return read_mapping(path)
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path.name} 不是有效的 TOML 方案")
+    return doc
 
 
 def discover_schema_paths(schemas_dir: Path) -> list[Path]:
     if not schemas_dir.is_dir():
         return []
-    by_id: dict[str, Path] = {}
-    for path in sorted(schemas_dir.glob("*.toml")):
-        if resource_ready(path):
-            by_id[path.stem] = path
-    for path in sorted(schemas_dir.glob("*.schema.yaml")):
-        if resource_ready(path):
-            sid = path.name.removesuffix(".schema.yaml")
-            by_id.setdefault(sid, path)
-    return [by_id[k] for k in sorted(by_id)]
+    return [path for path in sorted(schemas_dir.glob("*.toml")) if resource_ready(path)]
 
 
 def find_schema_path(schemas_dir: Path, key: str) -> Path:
-    toml_path = schemas_dir / f"{key}.toml"
-    if toml_path.is_file():
-        return toml_path
-    return schemas_dir / f"{key}.schema.yaml"
+    return schemas_dir / f"{key}.toml"
 
 
 def _extract_layouts(doc: dict) -> list[str]:
@@ -638,10 +705,10 @@ def evaluate_desktop_support(doc: dict) -> tuple[str, str, list[str]]:
 
 
 def schema_info(path: Path) -> tuple[str, str, str, str, str, str]:
-    fallback = path.stem if path.suffix == ".toml" else path.name.removesuffix(".schema.yaml")
+    fallback = path.stem
     try:
         doc = read_schema_doc(path)
-    except (OSError, ValueError, yaml.YAMLError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
         doc = {}
     schema = doc.get("schema")
     sid = schema.get("id") or schema.get("schema_id") if isinstance(schema, dict) else None
@@ -664,50 +731,46 @@ def schema_info(path: Path) -> tuple[str, str, str, str, str, str]:
     return name, version, identifier, kind, level, note
 
 
-# v2 translates auto_select and positive code lengths to speller options.
-# Write the consumer keys too: completion is read directly by TableTranslator,
-# and a zero length must clear any existing speller limit.
-TABLE_KEYS = {
-    "auto_select": ("speller", False),
-    "enable_completion": ("translator", True),
-    "max_code_length": ("speller", 0),
+TABLE_DEFAULTS = {
+    "auto_select": False,
+    "enable_completion": True,
+    "max_code_length": 0,
 }
 
 
 def table_settings(key, source):
-    patch = read_mapping(user_rime_dir() / f"{key}.custom.yaml").get("patch", {})
-    if not isinstance(patch, dict):
-        raise ValueError("方案补丁格式不支持编辑")
-    values = _flatten_patch(patch)
-    result = {}
+    doc = read_toml_file(config_toml_path())
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+    override = schemas.get(key) if isinstance(schemas.get(key), dict) else {}
     table_sec = source.get("table") if isinstance(source.get("table"), dict) else {}
-    for name, (section, default) in TABLE_KEYS.items():
-        table, consumer = "table/" + name, section + "/" + name
-        src_val = table_sec.get(name)
-        if src_val is None and name == "enable_completion":
-            src_val = table_sec.get("completion")
-        if src_val is None:
-            src_val = source.get(section, {}).get(name, default)
-        raw = values.get(table, values.get(consumer, src_val))
-        result[name] = max(0, int(raw)) if name == "max_code_length" else str(raw).lower() == "true"
+    result = {}
+    for name, default in TABLE_DEFAULTS.items():
+        if name == "enable_completion":
+            raw = override.get("completion", override.get("enable_completion"))
+            if raw is None:
+                raw = table_sec.get("completion", table_sec.get("enable_completion", default))
+        else:
+            raw = override.get(name)
+            if raw is None:
+                raw = table_sec.get(name, default)
+        if name == "max_code_length":
+            result[name] = max(0, int(raw))
+        else:
+            result[name] = bool(raw) if isinstance(raw, bool) else str(raw).lower() == "true"
     return result
 
 
 def save_table_settings(key, changes):
-    path = user_rime_dir() / f"{key}.custom.yaml"
-    doc = read_mapping(path)
-    patch = doc.setdefault("patch", {})
+    path = config_toml_path()
+    doc = read_toml_file(path)
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+    sec = schemas.get(key) if isinstance(schemas.get(key), dict) else {}
     for name, value in changes.items():
-        for section in ("table", TABLE_KEYS[name][0]):
-            if section in patch:
-                if not isinstance(patch[section], dict):
-                    raise ValueError(f"{key} 的 {section} 补丁无法合并")
-                patch[section][name] = value
-            if section not in patch or f"{section}/{name}" in patch:
-                patch[f"{section}/{name}"] = value
-    tmp = path.with_suffix(".yaml.tmp")
-    tmp.write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    tmp.replace(path)
+        toml_field = "completion" if name == "enable_completion" else name
+        sec[toml_field] = value
+    schemas[key] = sec
+    doc["schemas"] = schemas
+    write_toml_file(path, doc)
 
 
 def schema_request(identifier=None):
@@ -1399,9 +1462,8 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._schema_support.clear()
         try:
             self._enabled = {entry["schema"] for entry in schema_entries()}
-            self._previous = read_mapping(user_rime_dir() / "user.yaml").get("var", {}).get(
-                "previously_selected_schema", "")
-        except (OSError, ValueError, AttributeError, yaml.YAMLError) as exc:
+            self._previous = str(read_toml_file(state_toml_path()).get("previously_selected_schema") or "")
+        except (OSError, ValueError, AttributeError, tomllib.TOMLDecodeError) as exc:
             self._enabled, self._previous = set(), ""
             self._schema_group.set_description(f"无法读取配置：{exc}")
             self._update_schema_rows()
@@ -1477,7 +1539,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         try:
             doc = read_schema_doc(find_schema_path(user_rime_dir() / "schemas", key))
             options = table_settings(key, doc) if (kind == "码表" and not unsupported) else {}
-        except (OSError, KeyError, AttributeError, TypeError, ValueError, yaml.YAMLError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, KeyError, AttributeError, TypeError, ValueError, tomllib.TOMLDecodeError) as exc:
             self.add_toast(Adw.Toast.new(f"无法读取方案：{exc}"))
             return
         self._close_detail()
@@ -1719,7 +1781,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         page.add(layout)
         choice(layout, "排列方向", "☷", "azure", "style/horizontal",
                [(True, "横排"), (False, "竖排")], read_bool(self._patch, "style/horizontal", True))
-        size = Adw.SpinRow.new_with_range(3, 10, 1)
+        size = Adw.SpinRow.new_with_range(3, 9, 1)
         size.set_title("每页候选词")
         size.add_prefix(badge("＃", "mint"))
         size.set_value(self._page_size)
@@ -1909,21 +1971,6 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         subprocess.Popen(["xdg-open", str(rime_dir)])
 
     def _on_apply(self, _btn: Gtk.Button) -> None:
-        # librime compares whole seconds. A save in the build second can
-        # otherwise be ignored even after restarting the engine.
-        root = user_rime_dir()
-        try:
-            now = time.time()
-            last = read_mapping(root / "user.yaml").get("var", {}).get("last_build_time")
-            if last == int(now) or any(
-                path.is_file() and int(path.stat().st_mtime) == int(now)
-                for path in (root / "build/default.yaml", root / "build/ibus_rime.yaml")
-            ):
-                self.set_sensitive(False)
-                GLib.timeout_add(int((int(now) + 1 - now) * 1000) + 25, self._apply_now)
-                return
-        except (OSError, AttributeError, ValueError, yaml.YAMLError):
-            pass
         self._apply_now()
 
     def _apply_now(self):
