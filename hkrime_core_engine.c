@@ -36,6 +36,9 @@ struct _IBusRimeEngine {
   gboolean is_composing;
   guint last_num_candidates;
   gboolean last_has_more;
+  gboolean props_initialized;
+  uint32_t last_prop_flags;
+  char last_prop_schema[128];
   gboolean shift_lone_pending;
   char current_schema[128];
 };
@@ -87,9 +90,20 @@ static void ibus_rime_create_session(IBusRimeEngine* self) {
   self->cursor_in_page = 0;
 }
 
-static void ibus_rime_update_properties(IBusRimeEngine* self, const HkSnapshot* snap) {
+static void ibus_rime_update_properties(IBusRimeEngine* self, const HkSnapshot* snap, gboolean force) {
   if (!self->props || !self->session || !self->focused || self->disabled) return;
   uint32_t flags = hk_session_get_flags(self->session);
+  const uint32_t relevant = flags & (HK_FLAG_ASCII_MODE | HK_FLAG_TRADITIONAL | HK_FLAG_EMOJI);
+  const char* sid = (snap && snap->schema_id) ? snap->schema_id : "";
+  if (!force && self->props_initialized &&
+      self->last_prop_flags == relevant &&
+      !strcmp(self->last_prop_schema, sid)) {
+    return;
+  }
+  self->props_initialized = TRUE;
+  self->last_prop_flags = relevant;
+  g_strlcpy(self->last_prop_schema, sid, sizeof(self->last_prop_schema));
+
   gboolean is_ascii = (flags & HK_FLAG_ASCII_MODE) != 0;
   gboolean is_trad = (flags & HK_FLAG_TRADITIONAL) != 0;
   gboolean is_emoji = (flags & HK_FLAG_EMOJI) != 0;
@@ -145,7 +159,7 @@ static void ibus_rime_engine_update(IBusRimeEngine* self) {
     self->page_offset = 0;
     self->cursor_in_page = 0;
     ibus_rime_hide_ui(self);
-    ibus_rime_update_properties(self, snap);
+    ibus_rime_update_properties(self, snap, FALSE);
     return;
   }
 
@@ -230,7 +244,7 @@ static void ibus_rime_engine_update(IBusRimeEngine* self) {
     self->lookup_visible = FALSE;
   }
 
-  ibus_rime_update_properties(self, snap);
+  ibus_rime_update_properties(self, snap, FALSE);
 }
 
 static uint32_t translate_modifiers(guint ibus_mods) {
@@ -371,6 +385,7 @@ static void ibus_rime_engine_focus_in(IBusEngine* engine) {
   current_engine = self;
   self->focused = TRUE;
   self->disabled = FALSE;
+  self->props_initialized = FALSE;
   if (!self->session) ibus_rime_create_session(self);
   ibus_engine_register_properties(engine, self->props);
   ibus_rime_engine_update(self);
