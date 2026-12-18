@@ -77,6 +77,7 @@ static void ibus_rime_create_session(IBusRimeEngine* self) {
     self->session = hk_session_create(g_hk_engine, NULL);
   }
   if (self->session) {
+    hk_session_set_flags(self->session, HK_FLAG_NEURAL_LEARNING, HK_FLAG_NEURAL_LEARNING);
     const HkSnapshot* snap = hk_session_snapshot(self->session, 1);
     if (snap && snap->schema_id && *snap->schema_id) {
       g_strlcpy(self->current_schema, snap->schema_id, sizeof(self->current_schema));
