@@ -557,7 +557,7 @@ static void ibus_rime_engine_init(IBusRimeEngine* self) {
 
   prop = ibus_property_new("Preferences", PROP_TYPE_NORMAL,
                            ibus_text_new_from_static_string("首选项"),
-                           NULL, ibus_text_new_from_static_string(_("Rime preferences")),
+                           NULL, ibus_text_new_from_static_string(_("HKRIME preferences")),
                            TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
   ibus_prop_list_append(self->props, prop);
 

@@ -1136,7 +1136,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         page.add(setup)
         self._ob_schema_row, self._ob_schema_btn = self._resource_row(
             setup, "高峰客语 · 雾凇拼音", "字", "azure")
-        self._ob_schema_btn.set_tooltip_text("安装方案、词典和 OpenCC，保留用户词库并重启 IBus")
+        self._ob_schema_btn.set_tooltip_text("安装方案、词典和繁简/联想表，保留用户词库并重启 IBus")
         self._ob_schema_btn.connect("clicked", self._on_deploy_builtin_schemas)
         self._ob_ext_row, self._ob_ext_btn = self._resource_row(
             setup, "候选窗主题", "✦", "purple")
@@ -1265,7 +1265,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                     download_file_verified(url, tmp_bundle, None, on_prog)
                     bundle = tmp_bundle
 
-                GLib.idle_add(self._set_onboarding_busy, True, "正在解压方案、词典与 OpenCC 资源…", 0.9)
+                GLib.idle_add(self._set_onboarding_busy, True, "正在解压方案、词典与繁简/联想资源…", 0.9)
                 extract_schema_bundle(bundle, user_rime_dir())
                 subprocess.Popen(["ibus", "restart"])
                 GLib.idle_add(self._finish_task, True, "方案已安装，正在重启 IBus")
@@ -1751,14 +1751,14 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             if current in self._schema_rows and not self._schema_rows[current][2].get_active():
                 self._schema_rows[current][2].set_active(True)
         if requested and requested != current:
-            self.add_toast(Adw.Toast.new("未能切换，请确认已启用 Rime 并完成方案部署"))
+            self.add_toast(Adw.Toast.new("未能切换，请确认已启用 HKRIME 并完成方案部署"))
         self._update_schema_rows()
         if not current and self._schema_retry:
             self._schema_retry -= 1
             self._schema_note.set_label("正在等待输入引擎…")
             GLib.timeout_add(1000, self._request_schema)
         elif not current:
-            self._schema_note.set_label("未连接引擎 · 启用 Rime 后刷新")
+            self._schema_note.set_label("未连接引擎 · 启用 HKRIME 后刷新")
 
     def _build_candidate_page(self) -> Adw.PreferencesPage:
         page = Adw.PreferencesPage(title="候选窗", icon_name="view-list-symbolic")
