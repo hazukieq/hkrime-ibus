@@ -33,6 +33,9 @@ struct _IBusRimeEngine {
 
   guint page_offset;
   guint cursor_in_page;
+  gboolean is_composing;
+  guint last_num_candidates;
+  gboolean last_has_more;
   gboolean shift_lone_pending;
   char current_schema[128];
 };
@@ -135,12 +138,19 @@ static void ibus_rime_engine_update(IBusRimeEngine* self) {
   }
 
   if (!snap->is_composing) {
+    self->is_composing = FALSE;
+    self->last_num_candidates = 0;
+    self->last_has_more = FALSE;
     self->page_offset = 0;
     self->cursor_in_page = 0;
     ibus_rime_hide_ui(self);
     ibus_rime_update_properties(self, snap);
     return;
   }
+
+  self->is_composing = TRUE;
+  self->last_num_candidates = snap->num_candidates;
+  self->last_has_more = snap->has_more ? TRUE : FALSE;
 
   // Clamp page_offset if candidate list shrank
   if (self->page_offset > 0 && self->page_offset >= snap->num_candidates) {
@@ -167,7 +177,7 @@ static void ibus_rime_engine_update(IBusRimeEngine* self) {
                                  g_ibus_rime_settings.color_scheme->back_color, 0, char_len);
     }
     ibus_engine_update_preedit_text_with_mode((IBusEngine*)self, preedit_text,
-                                              char_len, TRUE, IBUS_ENGINE_PREEDIT_COMMIT);
+                                              char_len, TRUE, IBUS_ENGINE_PREEDIT_CLEAR);
     self->preedit_visible = TRUE;
     if (self->aux_visible) {
       ibus_engine_hide_auxiliary_text((IBusEngine*)self);
@@ -258,8 +268,7 @@ static gboolean ibus_rime_engine_process_key_event(IBusEngine* engine,
       uint32_t flags = hk_session_get_flags(self->session);
       gboolean next_ascii = !(flags & HK_FLAG_ASCII_MODE);
       // If composing when switching to ASCII, commit current raw input cleanly
-      const HkSnapshot* snap = hk_session_snapshot(self->session, 1);
-      if (next_ascii && snap && snap->is_composing) {
+      if (next_ascii && self->is_composing) {
         hk_session_key_event(self->session, HK_KEY_RETURN, 0);
       }
       hk_session_set_flags(self->session, HK_FLAG_ASCII_MODE,
@@ -280,15 +289,12 @@ static gboolean ibus_rime_engine_process_key_event(IBusEngine* engine,
     return FALSE;
   }
 
-  const HkSnapshot* pre_snap = hk_session_snapshot(self->session, self->page_offset + g_hkrime_page_size + 1);
-  const gboolean composing = (pre_snap && pre_snap->is_composing);
-
-  if (composing) {
+  if (self->is_composing) {
     guint page_size = g_hkrime_page_size;
     if (page_size < 3 || page_size > 9) page_size = 5;
 
     if (keyval == IBUS_KEY_Page_Down || keyval == IBUS_KEY_equal) {
-      if (pre_snap->num_candidates > self->page_offset + page_size || pre_snap->has_more) {
+      if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
         self->page_offset += page_size;
         self->cursor_in_page = 0;
         ibus_rime_engine_update(self);
@@ -304,14 +310,14 @@ static gboolean ibus_rime_engine_process_key_event(IBusEngine* engine,
       return TRUE;
     }
     if (keyval == IBUS_KEY_Down || keyval == IBUS_KEY_Right) {
-      guint avail = (pre_snap->num_candidates > self->page_offset)
-          ? (pre_snap->num_candidates - self->page_offset)
+      guint avail = (self->last_num_candidates > self->page_offset)
+          ? (self->last_num_candidates - self->page_offset)
           : 0;
       guint shown = avail < page_size ? avail : page_size;
       if (self->cursor_in_page + 1 < shown) {
         self->cursor_in_page++;
         ibus_rime_engine_update(self);
-      } else if (pre_snap->num_candidates > self->page_offset + page_size || pre_snap->has_more) {
+      } else if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
         self->page_offset += page_size;
         self->cursor_in_page = 0;
         ibus_rime_engine_update(self);
