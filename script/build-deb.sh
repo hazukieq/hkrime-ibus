@@ -22,13 +22,17 @@ cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build-core" \
   -DCMAKE_INSTALL_LIBEXECDIR=/usr/lib
 cmake --build "${ROOT_DIR}/build-core" -j"$(nproc)"
 
-# Build clean built-in schema bundle (TOML schemas + TSV dicts + assoc + conv, zero personal data)
+# Build clean built-in schema bundle (TOML schemas + TSV dicts + scoring_profile + assoc + conv, zero personal data)
 if [ ! -f "${HKRIME_ASSETS_DIR}/schemas/hakka.toml" ] || \
    [ ! -f "${HKRIME_ASSETS_DIR}/schemas/rime_ice.toml" ]; then
   echo "ERROR: Missing hakka/rime_ice assets in HKRIME_ASSETS_DIR=${HKRIME_ASSETS_DIR}" >&2
   exit 1
 fi
-tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" schemas dicts assoc conv
+BUNDLE_ITEMS=(schemas dicts assoc conv)
+if [ -f "${HKRIME_ASSETS_DIR}/scoring_profile.toml" ]; then
+  BUNDLE_ITEMS+=(scoring_profile.toml)
+fi
+tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" "${BUNDLE_ITEMS[@]}"
 
 # Stage runtime files only
 install -Dm 755 "${ROOT_DIR}/build-core/ibus-engine-rime" "${STAGE}/usr/lib/ibus-rime/ibus-engine-rime"
