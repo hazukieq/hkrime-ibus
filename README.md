@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Official Linux Desktop (IBus / GNOME) Adaptation of <a href="https://github.com/hazukieq/hkrime">hkrime</a></b><br/>
-  Zero-dependency C++17 <code>hkrime-core</code> (Native TOML · TSV/mmap <code>.hkdict</code> · KenLM &amp; INT8 NeuralLM) · GTK4/Libadwaita Preferences · GNOME Shell Candidate Theme
+  Zero-dependency C++17 <a href="https://github.com/hazukieq/hkrime-core"><code>hkrime-core</code></a> (Native TOML · HKDC/HKUD v3 · KenLM &amp; INT8 NeuralLM) · GTK4/Libadwaita Preferences · GNOME Shell Candidate Theme
 </p>
 
 <p align="center">
@@ -22,11 +22,11 @@
 
 **hkrime-ibus** is the official **Linux desktop adaptation** of [**hkrime**](https://github.com/hazukieq/hkrime) (derived from upstream [`rime/ibus-rime`](https://github.com/rime/ibus-rime)), bringing the complete **hkrime** input method ecosystem—supporting Hakka dialects, Mandarin, Double Pinyin, Wubi, Stroke, and arbitrary native TOML schemas—to Linux / GNOME desktops.
 
-Powered directly by the zero-dependency C++17 **`hkrime-core`** engine, `hkrime-ibus` has completely eliminated legacy `librime`, `yaml-cpp`, `python3-yaml`, `OpenCC`, `LevelDB`, `Boost`, `marisa`, and `glog` dependencies. All schemas, dictionaries, and desktop preferences use pure **TOML** (`schemas/*.toml`, `config.toml`, `state.toml`) and minimal **TSV** (`dicts/*.tsv`, `conv/*.tsv`, `assoc/*.tsv`).
+Powered directly by the zero-dependency C++17 [**`hkrime-core`**](https://github.com/hazukieq/hkrime-core) engine, `hkrime-ibus` has completely eliminated legacy `librime`, `yaml-cpp`, `python3-yaml`, `OpenCC`, `LevelDB`, `Boost`, `marisa`, and `glog` dependencies. All schemas, dictionaries, scoring profiles, and desktop preferences use pure **TOML** (`schemas/*.toml`, `scoring_profile.toml`, `config.toml`, `state.toml`) and minimal **TSV** (`dicts/*.tsv`, `conv/*.tsv`, `assoc/*.tsv`).
 
 ### Key Features / 核心特性
 
-- **Zero-Dependency `hkrime-core` Engine (Zero YAML)**：静态内嵌纯 C++17 `hkrime-core` 引擎（运行时仅依赖 `libibus-1.0` 与系统 GLib/libc），原生支持声明式 `schemas/*.toml`、`.tsv` 自动增量编译零拷贝 `build/*.hkdict`、原子持久化用户词库 `userdb/*.hkudb`、原生繁简/Emoji/颜文字表、KenLM 统计语法模型与端侧 INT8 GRU 神经句级精排（`NeuralLmEngine` + Continuous Cache）。
+- **Zero-Dependency [`hkrime-core`](https://github.com/hazukieq/hkrime-core) Engine (Zero YAML, HKDC/HKUD v3)**：静态内嵌纯 C++17 `hkrime-core` 引擎（运行时仅依赖 `libibus-1.0` 与系统 GLib/libc），原生支持声明式 `schemas/*.toml`、无损全量 `.tsv` 自动增量编译零拷贝 CSR 音节 ID Trie 词典 `build/*.hkdict`（HKDC v3，自动检测旧版重建）、Bayesian Dirichlet-Multinomial 惰性指数衰减原子用户词库 `userdb/*.hkudb`（HKUD v3，兼容旧版自动迁移）、`scoring_profile.toml` 统一 `ScoreBreakdown` 评分、短词组合/长句分层后验门控、原生繁简/Emoji/颜文字表、KenLM 统计语法模型与端侧 INT8 GRU 神经句级精排（`NeuralLmEngine` + Continuous Cache）。
 - **Native GTK4 / Libadwaita Preferences (`ibus-setup-rime`)**：基于 GTK4 + Libadwaita 与 Python 标准库 `tomllib` 构建（零 `python3-yaml` 依赖），同时接入 **GNOME 设置 → 键盘 → 输入源 → 首选项** 与顶栏 IBus 托盘菜单，所有偏好统一写入 `~/.config/ibus/hkrime/config.toml` 与 `state.toml`。
 - **桌面端 `layouts` 三级适配与自动过滤**：自动读取方案 `[schema].layouts`，对仅限触屏非 26 键的音码方案（如 `9key` / `12key` / `number`）在引擎与首选项中强制灰显禁用；对非 26 键但具备可打印 ASCII 键位的码表方案（如五笔画 `h/s/p/n/z`）标注为「勉强可用」并允许物理键输入。
 - **macOS-Inspired GNOME Shell Theme Extension (`hkrime-theme@hazukieq`)**：完整移植 Android 端 `ThemeTokens` 配色方案与配套深色模式，支持实时热切换、隐藏空翻页栏，以及根据光标工作区与候选窗高度自动调整弹出位置。
@@ -57,7 +57,7 @@ Then open **首选项 (`ibus-setup-rime`) → 引导** to:
 
 - `cmake >= 3.18`、`pkg-config`、C++17 compiler
 - `libibus-1.0` (development package)
-- `hkrime-core` source tree (passed via `-DHKRIME_CORE_DIR=...`)
+- [`hkrime-core`](https://github.com/hazukieq/hkrime-core) source tree (passed via `-DHKRIME_CORE_DIR=...`)
 
 ### Runtime Dependencies
 
@@ -101,7 +101,7 @@ ibus restart
 ### Project Ecosystem / 关联项目
 
 - **Android Main Repo (`hkrime`)**: https://github.com/hazukieq/hkrime — Android 输入法本体与方案生态（本仓库为 `hkrime` 的 Linux 桌面端 IBus / GNOME 适配）
-- **Core Engine (`hkrime-core`)**: 零外部依赖纯 C++17 核心解码引擎（Android 端与 Linux 桌面端共享同一解码内核）
+- **Core Engine (`hkrime-core`)**: https://github.com/hazukieq/hkrime-core — 零外部依赖纯 C++17 核心解码引擎（Android 端与 Linux 桌面端共享同一解码内核）
 - **Hakka Dialect Digitalization**: https://github.com/hazukieq/Yulin-gaofeng-hakka — 广西玉林高峰镇客家方言数字化整理参考
 
 ### Upstream & Open-Source References / 上游与开源参考
