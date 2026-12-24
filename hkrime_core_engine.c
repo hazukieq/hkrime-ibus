@@ -1,0 +1,1391 @@
+// Zero-librime IBus engine implementation powered by hkrime-core C API
+
+#include "hkrime_config.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <ibus.h>
+#include "hkrime/core_c_api.h"
+#include "hkrime_engine.h"
+#include "hkrime_notification.h"
+#include "hkrime_settings.h"
+
+static void hkrime_ibus_log(const char* tag, const char* fmt, ...) {
+  static GMutex log_mu;
+  static FILE* log_fp = NULL;
+  static char log_date[16] = {0};
+
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  struct tm tm_now;
+  localtime_r(&ts.tv_sec, &tm_now);
+  char today[16];
+  strftime(today, sizeof(today), "%Y%m%d", &tm_now);
+
+  g_mutex_lock(&log_mu);
+  if (!log_fp || strcmp(log_date, today) != 0) {
+    if (log_fp) {
+      fclose(log_fp);
+      log_fp = NULL;
+    }
+    const gchar* cfg_dir = g_get_user_config_dir();
+    if (cfg_dir && *cfg_dir) {
+      gchar* log_dir = g_build_filename(cfg_dir, "ibus", "hkrime", "logs", NULL);
+      if (g_mkdir_with_parents(log_dir, 0700) == 0) {
+        gchar* path = g_strdup_printf("%s/ibus-%s.log", log_dir, today);
+        log_fp = fopen(path, "a");
+        g_free(path);
+      }
+      g_free(log_dir);
+    }
+    g_strlcpy(log_date, today, sizeof(log_date));
+  }
+  if (log_fp) {
+    fprintf(log_fp, "%02d:%02d:%02d.%03ld [%s] ",
+            tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+            ts.tv_nsec / 1000000L, tag ? tag : "ibus");
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(log_fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', log_fp);
+    fflush(log_fp);
+  }
+  g_mutex_unlock(&log_mu);
+}
+
+#define _(x) (x)
+
+extern HkEngine* g_hk_engine;
+extern HkHandwriting* ibus_hkrime_get_handwriting(void);
+#include "hkrime_core_config.h"
+extern void ibus_hkrime_start(gboolean full_check);
+
+static gchar* g_pending_hw_commit = NULL;
+static gint64 g_pending_hw_commit_time_us = 0;
+static guint g_pending_hw_timer = 0;
+#define HKRIME_MAX_PENDING_COMMIT_BYTES 4096
+#define HKRIME_PENDING_COMMIT_TTL_US 60000000LL
+
+static void spawn_handwriting_pad(void) {
+  const gchar* argv[] = { IBUS_HKRIME_HANDWRITING_PATH, NULL };
+  g_spawn_async(NULL, (gchar**)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
+}
+
+static void spawn_symbols_panel(void) {
+  const gchar* argv[] = { IBUS_HKRIME_SYMBOLS_PATH, NULL };
+  g_spawn_async(NULL, (gchar**)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
+}
+
+static void spawn_setup_window(void) {
+  const gchar* argv[] = { IBUS_HKRIME_SETUP_PATH, NULL };
+  g_spawn_async(NULL, (gchar**)argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL);
+}
+
+typedef struct _IBusHkrimeEngine IBusHkrimeEngine;
+typedef struct _IBusHkrimeEngineClass IBusHkrimeEngineClass;
+
+struct _IBusHkrimeEngine {
+  IBusEngine parent;
+
+  HkSession* session;
+  IBusLookupTable* table;
+  IBusPropList* props;
+  gboolean focused;
+  gboolean has_focus_id;
+  char active_focus_id[128];
+  gboolean disabled;
+  gboolean lookup_visible;
+  gboolean preedit_visible;
+  gboolean aux_visible;
+
+  guint page_offset;
+  guint cursor_in_page;
+  gboolean is_composing;
+  guint last_num_candidates;
+  gboolean last_has_more;
+  gboolean props_initialized;
+  uint32_t last_prop_flags;
+  char last_prop_schema[128];
+  gboolean shift_lone_pending;
+  gboolean auto_private;
+  gboolean manual_private;
+  gint64 last_commit_time_us;
+  gboolean limit_notice_active;
+  guint limit_notice_timer;
+  gboolean menu_open;
+  guint menu_cursor;
+  guint menu_count;
+  guint menu_schema_count;
+  char menu_schema_ids[9][128];
+  char current_schema[128];
+};
+
+#define HKRIME_MAX_CODE_LENGTH 48
+#define HKRIME_LIMIT_NOTICE_MS 1600
+
+struct _IBusHkrimeEngineClass {
+  IBusEngineClass parent;
+};
+
+static IBusHkrimeEngine* current_engine = NULL;
+static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self);
+
+static gboolean flush_pending_hw_commit_cb(gpointer user_data) {
+  g_pending_hw_timer = 0;
+  IBusHkrimeEngine* self = current_engine;
+  (void)user_data;
+  if (!self || !self->focused || self->disabled) return G_SOURCE_REMOVE;
+  if (g_pending_hw_commit && *g_pending_hw_commit) {
+    gint64 age = g_get_monotonic_time() - g_pending_hw_commit_time_us;
+    if (!self->auto_private && age >= 0 && age <= HKRIME_PENDING_COMMIT_TTL_US) {
+      if (self->session) {
+        if (self->is_composing) {
+          hk_session_reset(self->session);
+          self->is_composing = FALSE;
+          ibus_hkrime_hide_ui(self);
+        }
+        hk_session_editor_boundary(self->session);
+      }
+      IBusText* text = ibus_text_new_from_string(g_pending_hw_commit);
+      ibus_engine_commit_text((IBusEngine*)self, text);
+    }
+    g_clear_pointer(&g_pending_hw_commit, g_free);
+    g_pending_hw_commit_time_us = 0;
+  }
+  return G_SOURCE_REMOVE;
+}
+
+G_DEFINE_TYPE(IBusHkrimeEngine, ibus_hkrime_engine, IBUS_TYPE_ENGINE)
+
+static void ibus_hkrime_engine_update(IBusHkrimeEngine* self);
+
+static void clear_limit_notice(IBusHkrimeEngine* self) {
+  if (self->limit_notice_timer) {
+    g_source_remove(self->limit_notice_timer);
+    self->limit_notice_timer = 0;
+  }
+  self->limit_notice_active = FALSE;
+}
+
+static gboolean hide_limit_notice_cb(gpointer user_data) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)user_data;
+  self->limit_notice_timer = 0;
+  if (self->limit_notice_active) {
+    self->limit_notice_active = FALSE;
+    if (self->focused && !self->disabled && self->is_composing) {
+      ibus_hkrime_engine_update(self);
+    }
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void show_limit_notice(IBusHkrimeEngine* self) {
+  if (self->limit_notice_timer) {
+    g_source_remove(self->limit_notice_timer);
+    self->limit_notice_timer = 0;
+  }
+  self->limit_notice_active = TRUE;
+  self->limit_notice_timer =
+      g_timeout_add(HKRIME_LIMIT_NOTICE_MS, hide_limit_notice_cb, self);
+  ibus_hkrime_engine_update(self);
+}
+
+static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self) {
+  if (self->preedit_visible) {
+    ibus_engine_hide_preedit_text((IBusEngine*)self);
+    self->preedit_visible = FALSE;
+  }
+  if (self->aux_visible) {
+    ibus_engine_hide_auxiliary_text((IBusEngine*)self);
+    self->aux_visible = FALSE;
+  }
+  if (self->lookup_visible) {
+    ibus_engine_hide_lookup_table((IBusEngine*)self);
+    self->lookup_visible = FALSE;
+  }
+}
+
+static const char* find_schema_display_name(const char* sid) {
+  if (!g_hk_engine || !sid) return sid;
+  uint32_t n = hk_engine_schema_count(g_hk_engine);
+  for (uint32_t i = 0; i < n; ++i) {
+    const char* id = hk_engine_schema_id(g_hk_engine, i);
+    if (id && !strcmp(id, sid)) {
+      const char* name = hk_engine_schema_name(g_hk_engine, i);
+      return (name && *name) ? name : sid;
+    }
+  }
+  return sid;
+}
+
+static void render_quick_menu(IBusHkrimeEngine* self) {
+  if (!self->session) return;
+  ibus_lookup_table_clear(self->table);
+  ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
+
+  // Up to 4 enabled schemas + 5 quick actions = max 9 single-key items (1..9).
+  guint enabled_n = hkrime_enabled_schema_count();
+  guint max_schemas = enabled_n > 4 ? 4 : enabled_n;
+  self->menu_schema_count = 0;
+  guint item_idx = 0;
+
+  for (guint i = 0; i < max_schemas; ++i) {
+    const char* sid = hkrime_enabled_schema_id(i);
+    if (!sid || !*sid) continue;
+    g_strlcpy(self->menu_schema_ids[self->menu_schema_count], sid,
+              sizeof(self->menu_schema_ids[0]));
+    self->menu_schema_count++;
+    gboolean active = !strcmp(self->current_schema, sid);
+    const char* sname = find_schema_display_name(sid);
+    gchar* line = g_strdup_printf("%s%s", sname, active ? "  ✓" : "");
+    ibus_lookup_table_append_candidate(self->table, ibus_text_new_from_string(line));
+    g_free(line);
+    gchar lbl[4];
+    g_snprintf(lbl, sizeof(lbl), "%u", item_idx + 1);
+    ibus_lookup_table_set_label(self->table, item_idx, ibus_text_new_from_string(lbl));
+    item_idx++;
+  }
+
+  uint32_t flags = hk_session_get_flags(self->session);
+  const gchar* actions[5];
+  gchar* a0 = g_strdup_printf("繁简输出：%s", (flags & HK_FLAG_TRADITIONAL) ? "繁体" : "简体");
+  gchar* a1 = g_strdup_printf("Emoji 联想：%s", (flags & HK_FLAG_EMOJI) ? "开" : "关");
+  gchar* a2 = g_strdup_printf("无痕模式：%s", (flags & HK_FLAG_PRIVATE_MODE) ? "开" : "关");
+  actions[0] = a0;
+  actions[1] = a1;
+  actions[2] = a2;
+  actions[3] = "符号与表情面板…";
+  actions[4] = "手写输入板…";
+
+  for (guint i = 0; i < 5 && item_idx < 9; ++i) {
+    ibus_lookup_table_append_candidate(self->table, ibus_text_new_from_string(actions[i]));
+    gchar lbl[4];
+    g_snprintf(lbl, sizeof(lbl), "%u", item_idx + 1);
+    ibus_lookup_table_set_label(self->table, item_idx, ibus_text_new_from_string(lbl));
+    item_idx++;
+  }
+  g_free(a0);
+  g_free(a1);
+  g_free(a2);
+
+  self->menu_count = item_idx;
+  if (self->menu_cursor >= self->menu_count) self->menu_cursor = 0;
+  ibus_lookup_table_set_page_size(self->table, self->menu_count > 0 ? self->menu_count : 5);
+  ibus_lookup_table_set_cursor_pos(self->table, self->menu_cursor);
+
+  IBusText* aux = ibus_text_new_from_string("HKRIME 快捷菜单（1-9 / ↑↓空格 / Esc）");
+  ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
+  self->aux_visible = TRUE;
+  if (self->preedit_visible) {
+    ibus_engine_hide_preedit_text((IBusEngine*)self);
+    self->preedit_visible = FALSE;
+  }
+  ibus_engine_update_lookup_table((IBusEngine*)self, self->table, TRUE);
+  self->lookup_visible = TRUE;
+}
+
+static void activate_quick_menu_item(IBusHkrimeEngine* self, guint idx) {
+  if (!self->menu_open || idx >= self->menu_count) return;
+  self->menu_open = FALSE;
+  ibus_hkrime_hide_ui(self);
+
+  if (idx < self->menu_schema_count) {
+    const char* sid = self->menu_schema_ids[idx];
+    if (self->session && sid && *sid && strcmp(self->current_schema, sid) != 0) {
+      if (hk_session_select_schema(self->session, sid)) {
+        g_strlcpy(self->current_schema, sid, sizeof(self->current_schema));
+        hkrime_apply_preferences(self->session, sid);
+        hkrime_remember_schema(sid);
+        self->page_offset = 0;
+        self->cursor_in_page = 0;
+      }
+    }
+    ibus_hkrime_engine_update(self);
+    return;
+  }
+
+  guint act = idx - self->menu_schema_count;
+  if (!self->session) return;
+  uint32_t f = hk_session_get_flags(self->session);
+  switch (act) {
+    case 0:
+      hk_session_set_flags(self->session, HK_FLAG_TRADITIONAL,
+                           (f & HK_FLAG_TRADITIONAL) ? 0 : HK_FLAG_TRADITIONAL);
+      ibus_hkrime_engine_update(self);
+      break;
+    case 1: {
+      uint32_t mask = HK_FLAG_EMOJI | HK_FLAG_KAOMOJI;
+      hk_session_set_flags(self->session, mask, (f & HK_FLAG_EMOJI) ? 0 : mask);
+      ibus_hkrime_engine_update(self);
+      break;
+    }
+    case 2: {
+      self->manual_private = !self->manual_private;
+      gboolean priv = self->auto_private || self->manual_private;
+      hk_session_set_flags(self->session, HK_FLAG_PRIVATE_MODE,
+                           priv ? HK_FLAG_PRIVATE_MODE : 0);
+      ibus_hkrime_engine_update(self);
+      break;
+    }
+    case 3:
+      spawn_symbols_panel();
+      break;
+    case 4:
+      spawn_handwriting_pad();
+      break;
+    default:
+      break;
+  }
+}
+
+static void ibus_hkrime_create_session(IBusHkrimeEngine* self) {
+  if (!g_hk_engine) return;
+  if (self->session) {
+    hk_session_destroy(self->session);
+    self->session = NULL;
+  }
+  const char* target = hkrime_schema_enabled(self->current_schema)
+      ? self->current_schema : g_hkrime_default_schema;
+  if (!*target) return;
+  self->session = hk_session_create(g_hk_engine, target);
+  if (self->session) {
+    if (target != self->current_schema)
+      g_strlcpy(self->current_schema, target, sizeof(self->current_schema));
+    hkrime_apply_preferences(self->session, target);
+  }
+  self->page_offset = 0;
+  self->cursor_in_page = 0;
+}
+
+static void ibus_hkrime_update_properties(IBusHkrimeEngine* self, const HkSnapshot* snap, gboolean force) {
+  if (!self->props || !self->session || !self->focused || self->disabled) return;
+  uint32_t flags = hk_session_get_flags(self->session);
+  const uint32_t relevant =
+      flags & (HK_FLAG_ASCII_MODE | HK_FLAG_TRADITIONAL | HK_FLAG_EMOJI | HK_FLAG_PRIVATE_MODE);
+  const char* sid = (snap && snap->schema_id) ? snap->schema_id : "";
+  if (!force && self->props_initialized &&
+      self->last_prop_flags == relevant &&
+      !strcmp(self->last_prop_schema, sid)) {
+    return;
+  }
+  self->props_initialized = TRUE;
+  self->last_prop_flags = relevant;
+  g_strlcpy(self->last_prop_schema, sid, sizeof(self->last_prop_schema));
+
+  gboolean is_ascii = (flags & HK_FLAG_ASCII_MODE) != 0;
+  gboolean is_trad = (flags & HK_FLAG_TRADITIONAL) != 0;
+  gboolean is_emoji = (flags & HK_FLAG_EMOJI) != 0;
+  gboolean is_private = (flags & HK_FLAG_PRIVATE_MODE) != 0;
+
+  for (guint i = 0;; ++i) {
+    IBusProperty* prop = ibus_prop_list_get(self->props, i);
+    if (!prop) break;
+    const gchar* key = ibus_property_get_key(prop);
+    if (!g_strcmp0(key, "InputMode")) {
+      const char* sname = (snap && snap->schema_name && *snap->schema_name) ? snap->schema_name : "中文";
+      gchar* lbl = is_ascii ? g_strdup("英文") : g_strdup_printf("%s", sname);
+      ibus_property_set_label(prop, ibus_text_new_from_string(lbl));
+      ibus_property_set_icon(prop, is_ascii ? (IBUS_HKRIME_ICONS_DIR "/abc.png")
+                                            : (IBUS_HKRIME_ICONS_DIR "/zh.png"));
+      g_free(lbl);
+      ibus_engine_update_property((IBusEngine*)self, prop);
+    } else if (!g_strcmp0(key, "ScriptConvert")) {
+      ibus_property_set_state(prop, is_trad ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED);
+      ibus_engine_update_property((IBusEngine*)self, prop);
+    } else if (!g_strcmp0(key, "EmojiFilter")) {
+      ibus_property_set_state(prop, is_emoji ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED);
+      ibus_engine_update_property((IBusEngine*)self, prop);
+    } else if (!g_strcmp0(key, "PrivateMode")) {
+      ibus_property_set_state(prop, is_private ? PROP_STATE_CHECKED : PROP_STATE_UNCHECKED);
+      ibus_engine_update_property((IBusEngine*)self, prop);
+    }
+  }
+}
+
+static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
+  self->menu_open = FALSE;
+  if (!self->session) {
+    ibus_hkrime_hide_ui(self);
+    return;
+  }
+
+  guint page_size = g_hkrime_page_size;
+  if (page_size < 3 || page_size > 9) page_size = 5;
+
+  uint32_t req = self->page_offset + page_size + 1;
+  if (req < 16) req = 16;
+  const HkSnapshot* snap = hk_session_snapshot(self->session, req);
+  if (!snap) {
+    ibus_hkrime_hide_ui(self);
+    return;
+  }
+
+  if (snap->commit_text && *snap->commit_text) {
+    IBusText* text = ibus_text_new_from_string(snap->commit_text);
+    ibus_engine_commit_text((IBusEngine*)self, text);
+    self->last_commit_time_us = g_get_monotonic_time();
+  }
+
+  if (!snap->is_composing) {
+    self->is_composing = FALSE;
+    self->last_num_candidates = 0;
+    self->last_has_more = FALSE;
+    self->page_offset = 0;
+    self->cursor_in_page = 0;
+    clear_limit_notice(self);
+    ibus_hkrime_hide_ui(self);
+    ibus_hkrime_update_properties(self, snap, FALSE);
+    return;
+  }
+
+  self->is_composing = TRUE;
+  self->last_num_candidates = snap->num_candidates;
+  self->last_has_more = snap->has_more ? TRUE : FALSE;
+
+  // Clamp page_offset if candidate list shrank
+  if (self->page_offset > 0 && self->page_offset >= snap->num_candidates) {
+    self->page_offset = 0;
+    self->cursor_in_page = 0;
+  }
+
+  // Build preedit string
+  const char* preedit_str = snap->preedit ? snap->preedit : "";
+  if (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW &&
+      snap->num_candidates > 0 && snap->candidates[0].display_text) {
+    preedit_str = snap->candidates[0].display_text;
+  }
+
+  IBusText* preedit_text = ibus_text_new_from_string(preedit_str);
+  guint char_len = (guint)g_utf8_strlen(preedit_str, -1);
+  if (g_ibus_hkrime_settings.embed_preedit_text) {
+    ibus_text_append_attribute(preedit_text, IBUS_ATTR_TYPE_UNDERLINE,
+                               IBUS_ATTR_UNDERLINE_SINGLE, 0, char_len);
+    if (g_ibus_hkrime_settings.color_scheme) {
+      ibus_text_append_attribute(preedit_text, IBUS_ATTR_TYPE_FOREGROUND,
+                                 g_ibus_hkrime_settings.color_scheme->text_color, 0, char_len);
+      ibus_text_append_attribute(preedit_text, IBUS_ATTR_TYPE_BACKGROUND,
+                                 g_ibus_hkrime_settings.color_scheme->back_color, 0, char_len);
+    }
+    ibus_engine_update_preedit_text_with_mode((IBusEngine*)self, preedit_text,
+                                              char_len, TRUE, IBUS_ENGINE_PREEDIT_CLEAR);
+    self->preedit_visible = TRUE;
+    if (self->limit_notice_active) {
+      gchar* notice = g_strdup_printf("已达 %d 键上限", HKRIME_MAX_CODE_LENGTH);
+      IBusText* aux = ibus_text_new_from_string(notice);
+      guint nlen = (guint)g_utf8_strlen(notice, -1);
+      ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0xd93025, 0, nlen);
+      g_free(notice);
+      ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
+      self->aux_visible = TRUE;
+    } else if (self->aux_visible) {
+      ibus_engine_hide_auxiliary_text((IBusEngine*)self);
+      self->aux_visible = FALSE;
+    }
+  } else {
+    if (self->limit_notice_active) {
+      g_object_ref_sink(preedit_text);
+      g_object_unref(preedit_text);
+      gchar* combined = g_strdup_printf("%s  · 已达 %d 键上限",
+                                        preedit_str, HKRIME_MAX_CODE_LENGTH);
+      IBusText* aux = ibus_text_new_from_string(combined);
+      guint total = (guint)g_utf8_strlen(combined, -1);
+      if (total > char_len) {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND,
+                                   0xd93025, char_len, total);
+      }
+      g_free(combined);
+      ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
+    } else {
+      ibus_engine_update_auxiliary_text((IBusEngine*)self, preedit_text, TRUE);
+    }
+    self->aux_visible = TRUE;
+    if (self->preedit_visible) {
+      ibus_engine_hide_preedit_text((IBusEngine*)self);
+      self->preedit_visible = FALSE;
+    }
+  }
+
+  // Populate lookup table for current page
+  ibus_lookup_table_clear(self->table);
+  ibus_lookup_table_set_page_size(self->table, page_size);
+  ibus_lookup_table_set_orientation(self->table, g_ibus_hkrime_settings.lookup_table_orientation);
+
+  guint avail = (snap->num_candidates > self->page_offset)
+      ? (snap->num_candidates - self->page_offset)
+      : 0;
+  guint shown = avail < page_size ? avail : page_size;
+  if (shown > 0) {
+    if (self->cursor_in_page >= shown) self->cursor_in_page = 0;
+    for (guint i = 0; i < shown; ++i) {
+      const HkCandidate* c = &snap->candidates[self->page_offset + i];
+      const char* disp = c->display_text ? c->display_text : "";
+      const char* cmt = (g_ibus_hkrime_settings.show_comment && c->comment && *c->comment)
+                            ? c->comment
+                            : NULL;
+      gchar* item = cmt ? g_strdup_printf("%s %s", disp, cmt) : g_strdup(disp);
+      IBusText* cand_text = ibus_text_new_from_string(item);
+      if (cmt) {
+        guint dlen = (guint)g_utf8_strlen(disp, -1);
+        guint total = (guint)g_utf8_strlen(item, -1);
+        ibus_text_append_attribute(cand_text, IBUS_ATTR_TYPE_FOREGROUND,
+                                   0x888888, dlen + 1, total);
+      }
+      g_free(item);
+      ibus_lookup_table_append_candidate(self->table, cand_text);
+      gchar label_buf[4];
+      g_snprintf(label_buf, sizeof(label_buf), "%u", i + 1);
+      ibus_lookup_table_set_label(self->table, i, ibus_text_new_from_string(label_buf));
+    }
+    ibus_lookup_table_set_cursor_pos(self->table, self->cursor_in_page);
+    ibus_engine_update_lookup_table((IBusEngine*)self, self->table, TRUE);
+    self->lookup_visible = TRUE;
+  } else if (self->lookup_visible) {
+    ibus_engine_hide_lookup_table((IBusEngine*)self);
+    self->lookup_visible = FALSE;
+  }
+
+  ibus_hkrime_update_properties(self, snap, FALSE);
+}
+
+static uint32_t translate_modifiers(guint ibus_mods) {
+  uint32_t m = 0;
+  if (ibus_mods & IBUS_SHIFT_MASK) m |= HK_MOD_SHIFT;
+  if (ibus_mods & IBUS_LOCK_MASK) m |= HK_MOD_CAPS;
+  if (ibus_mods & IBUS_CONTROL_MASK) m |= HK_MOD_CTRL;
+  if (ibus_mods & IBUS_MOD1_MASK) m |= HK_MOD_ALT;
+  if (ibus_mods & IBUS_SUPER_MASK) m |= HK_MOD_SUPER;
+  if (ibus_mods & IBUS_RELEASE_MASK) m |= HK_MOD_RELEASE;
+  return m;
+}
+
+static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
+                                                   guint keyval,
+                                                   guint keycode,
+                                                   guint modifiers) {
+  (void)keycode;
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (!self->focused || self->disabled) return FALSE;
+  if (!self->session) ibus_hkrime_create_session(self);
+  if (!self->session) return FALSE;
+
+  const gboolean is_release = (modifiers & IBUS_RELEASE_MASK) != 0;
+  const gboolean is_shift_key = (keyval == IBUS_KEY_Shift_L || keyval == IBUS_KEY_Shift_R);
+
+  // Lone Shift press+release toggles ASCII / Chinese mode cleanly
+  if (is_shift_key) {
+    if (!is_release) {
+      if (!(modifiers & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_SUPER_MASK))) {
+        self->shift_lone_pending = TRUE;
+      }
+      return FALSE;
+    }
+    if (self->shift_lone_pending) {
+      self->shift_lone_pending = FALSE;
+      uint32_t flags = hk_session_get_flags(self->session);
+      gboolean next_ascii = !(flags & HK_FLAG_ASCII_MODE);
+      // If composing when switching to ASCII, commit current raw input cleanly
+      if (next_ascii && self->is_composing) {
+        hk_session_key_event(self->session, HK_KEY_RETURN, 0);
+      }
+      hk_session_set_flags(self->session, HK_FLAG_ASCII_MODE,
+                           next_ascii ? HK_FLAG_ASCII_MODE : 0);
+      hkrime_ibus_log("mode", "shift_toggle ascii=%d was_composing=%d",
+                      (int)next_ascii, (int)self->is_composing);
+      ibus_hkrime_engine_update(self);
+    }
+    return FALSE;
+  }
+
+  if (!is_release) {
+    self->shift_lone_pending = FALSE;
+  } else {
+    return FALSE;
+  }
+
+  uint32_t hk_mods = translate_modifiers(modifiers);
+  // Cross-DE Quick Menu shortcut: F4 or Ctrl+` (never hijacked by Chrome/Terminal).
+  gboolean is_menu_hotkey =
+      (keyval == IBUS_KEY_F4 && !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER))) ||
+      ((keyval == IBUS_KEY_grave || keyval == IBUS_KEY_asciitilde) &&
+       (hk_mods & HK_MOD_CTRL) && !(hk_mods & (HK_MOD_ALT | HK_MOD_SUPER)));
+  if (is_menu_hotkey) {
+    if (self->menu_open) {
+      self->menu_open = FALSE;
+      ibus_hkrime_hide_ui(self);
+    } else {
+      if (self->is_composing) {
+        hk_session_reset(self->session);
+        self->is_composing = FALSE;
+        self->page_offset = 0;
+        self->cursor_in_page = 0;
+        clear_limit_notice(self);
+      }
+      self->menu_open = TRUE;
+      self->menu_cursor = 0;
+      render_quick_menu(self);
+    }
+    return TRUE;
+  }
+
+  if (self->menu_open) {
+    if (keyval == IBUS_KEY_Escape) {
+      self->menu_open = FALSE;
+      ibus_hkrime_hide_ui(self);
+      return TRUE;
+    }
+    if (keyval == IBUS_KEY_Down) {
+      if (self->menu_count > 0) {
+        self->menu_cursor = (self->menu_cursor + 1) % self->menu_count;
+        render_quick_menu(self);
+      }
+      return TRUE;
+    }
+    if (keyval == IBUS_KEY_Up) {
+      if (self->menu_count > 0) {
+        self->menu_cursor = (self->menu_cursor + self->menu_count - 1) % self->menu_count;
+        render_quick_menu(self);
+      }
+      return TRUE;
+    }
+    if (keyval == IBUS_KEY_space || keyval == IBUS_KEY_Return || keyval == IBUS_KEY_KP_Enter) {
+      activate_quick_menu_item(self, self->menu_cursor);
+      return TRUE;
+    }
+    if (keyval >= '1' && keyval <= '9' && !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER | HK_MOD_SHIFT))) {
+      guint idx = (guint)(keyval - '1');
+      if (idx < self->menu_count) {
+        activate_quick_menu_item(self, idx);
+        return TRUE;
+      }
+    }
+    self->menu_open = FALSE;
+    ibus_hkrime_hide_ui(self);
+  }
+
+  if ((hk_mods & (HK_MOD_CTRL | HK_MOD_ALT)) == (HK_MOD_CTRL | HK_MOD_ALT) &&
+      !(hk_mods & HK_MOD_SUPER) &&
+      (keyval == IBUS_KEY_h || keyval == IBUS_KEY_H)) {
+    spawn_handwriting_pad();
+    return TRUE;
+  }
+  if ((hk_mods & (HK_MOD_CTRL | HK_MOD_ALT)) == (HK_MOD_CTRL | HK_MOD_ALT) &&
+      !(hk_mods & HK_MOD_SUPER) &&
+      (keyval == IBUS_KEY_semicolon || keyval == IBUS_KEY_colon)) {
+    spawn_symbols_panel();
+    return TRUE;
+  }
+  // Aligned with Android HardwareKeyboardController:
+  // Ctrl+Shift+/ (or ?) opens settings / quick menu (in apps that forward it).
+  if ((hk_mods & HK_MOD_CTRL) && !(hk_mods & (HK_MOD_ALT | HK_MOD_SUPER)) &&
+      (keyval == IBUS_KEY_question ||
+       ((hk_mods & HK_MOD_SHIFT) && keyval == IBUS_KEY_slash))) {
+    spawn_setup_window();
+    return TRUE;
+  }
+  // Shift+Delete / Ctrl+Delete while composing deletes highlighted user candidate.
+  if (self->is_composing && keyval == IBUS_KEY_Delete &&
+      (hk_mods & (HK_MOD_SHIFT | HK_MOD_CTRL))) {
+    uint32_t idx = self->page_offset + self->cursor_in_page;
+    const HkSnapshot* snap = hk_session_snapshot(self->session, idx + 1);
+    if (snap && idx < snap->num_candidates) {
+      const HkCandidate* c = &snap->candidates[idx];
+      if (c->reading && c->raw_text &&
+          hk_session_delete_candidate(self->session, c->reading, c->raw_text)) {
+        self->page_offset = 0;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+        return TRUE;
+      }
+    }
+    return TRUE;
+  }
+  if (hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER)) {
+    return FALSE;
+  }
+
+  // Aligned with Android: immediate Backspace after an accidental commit triggers
+  // Session's atomic UndoLastCommit (rolls back userdb, context, neural cache, and
+  // arms pre-commit neural repair inside hkrime-core).
+  if (!self->is_composing && keyval == IBUS_KEY_BackSpace &&
+      self->last_commit_time_us > 0) {
+    hk_session_undo_last_commit(self->session);
+    self->last_commit_time_us = 0;
+    return FALSE;
+  }
+  if (!self->is_composing && keyval != IBUS_KEY_BackSpace) {
+    self->last_commit_time_us = 0;
+  }
+
+  // Aligned with Android Hardware Keyboard Mode (HardwareKeyboardController.kt +
+  // UnifiedHardwareCandidateSource):
+  // - PageDown / = / ] -> next page; PageUp / - / [ -> prev page
+  // - Vertical layout: Up/Down move highlight (cross-page), Left/Right page prev/next
+  // - Horizontal layout: Left/Right move highlight (cross-page), Up/Down page prev/next
+  // - Space selects highlighted slot; 1-9 selects slot on current page
+  if (self->is_composing && !(hk_mods & HK_MOD_SHIFT)) {
+    guint page_size = g_hkrime_page_size;
+    if (page_size < 3 || page_size > 9) page_size = 5;
+    const gboolean is_vertical =
+        (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_HORIZONTAL);
+
+    // Keep '[' and ']' free for Chinese bracket punctuation candidates (2.A),
+    // aligned with Android HardwareKeyboardController (PageUp/PageDown, -/=, arrows).
+    gboolean want_next_page =
+        (keyval == IBUS_KEY_Page_Down || keyval == IBUS_KEY_equal ||
+         (is_vertical ? (keyval == IBUS_KEY_Right) : (keyval == IBUS_KEY_Down)));
+    gboolean want_prev_page =
+        (keyval == IBUS_KEY_Page_Up || keyval == IBUS_KEY_minus ||
+         (is_vertical ? (keyval == IBUS_KEY_Left) : (keyval == IBUS_KEY_Up)));
+    gboolean want_next_cand =
+        is_vertical ? (keyval == IBUS_KEY_Down) : (keyval == IBUS_KEY_Right);
+    gboolean want_prev_cand =
+        is_vertical ? (keyval == IBUS_KEY_Up) : (keyval == IBUS_KEY_Left);
+
+    if (want_next_page) {
+      if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
+        self->page_offset += page_size;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+      }
+      return TRUE;
+    }
+    if (want_prev_page) {
+      if (self->page_offset >= page_size) {
+        self->page_offset -= page_size;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+      }
+      return TRUE;
+    }
+    if (want_next_cand) {
+      guint avail = (self->last_num_candidates > self->page_offset)
+          ? (self->last_num_candidates - self->page_offset)
+          : 0;
+      guint shown = avail < page_size ? avail : page_size;
+      if (self->cursor_in_page + 1 < shown) {
+        self->cursor_in_page++;
+        ibus_hkrime_engine_update(self);
+      } else if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
+        self->page_offset += page_size;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+      }
+      return TRUE;
+    }
+    if (want_prev_cand) {
+      if (self->cursor_in_page > 0) {
+        self->cursor_in_page--;
+        ibus_hkrime_engine_update(self);
+      } else if (self->page_offset >= page_size) {
+        self->page_offset -= page_size;
+        self->cursor_in_page = page_size - 1;
+        ibus_hkrime_engine_update(self);
+      }
+      return TRUE;
+    }
+    if (keyval == IBUS_KEY_space) {
+      if (hk_session_select_candidate(self->session, self->page_offset + self->cursor_in_page)) {
+        self->page_offset = 0;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+      }
+      return TRUE;
+    }
+    if (keyval >= '1' && keyval <= '9') {
+      guint idx = (guint)(keyval - '1');
+      if (idx < page_size &&
+          hk_session_select_candidate(self->session, self->page_offset + idx)) {
+        self->page_offset = 0;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+      }
+      return TRUE;
+    }
+  }
+
+  // Aligned with Android CompositionInput.MAX_CODE_LENGTH (48) + showLimitNotice (1600ms).
+  if (self->is_composing &&
+      ((keyval >= 'a' && keyval <= 'z') || keyval == '\'') &&
+      !(hk_mods & (HK_MOD_SHIFT | HK_MOD_CAPS))) {
+    const HkSnapshot* snap = hk_session_snapshot(self->session, 1);
+    const char* raw = (snap && snap->raw_input) ? snap->raw_input : "";
+    if (strlen(raw) >= HKRIME_MAX_CODE_LENGTH) {
+      show_limit_notice(self);
+      return TRUE;
+    }
+  }
+
+  const gint64 t0_us = g_get_monotonic_time();
+  bool handled = hk_session_key_event(self->session, (uint32_t)keyval, hk_mods);
+  const double dt_ms = (double)(g_get_monotonic_time() - t0_us) / 1000.0;
+  if (handled) {
+    self->page_offset = 0;
+    self->cursor_in_page = 0;
+    ibus_hkrime_engine_update(self);
+    hkrime_ibus_log("key", "kv=0x%x mods=0x%x handled=1 composing=%d cands=%u ms=%.2f",
+                    keyval, hk_mods, (int)self->is_composing, self->last_num_candidates, dt_ms);
+    return TRUE;
+  }
+  if (keyval >= 0x20 && keyval <= 0x7E) {
+    uint32_t fl = hk_session_get_flags(self->session);
+    hkrime_ibus_log("key", "kv=0x%x mods=0x%x handled=0 ascii=%d composing=%d",
+                    keyval, hk_mods, (int)((fl & HK_FLAG_ASCII_MODE) != 0), (int)self->is_composing);
+  }
+  // Aligned with Android HardwareKeyboardController: if a printable ASCII key
+  // passes through (e.g., CapsLock uppercase), clear any stale composition cleanly.
+  if (self->is_composing && keyval >= 0x20 && keyval <= 0x7E) {
+    hk_session_reset(self->session);
+    self->page_offset = 0;
+    self->cursor_in_page = 0;
+    ibus_hkrime_engine_update(self);
+  }
+  return FALSE;
+}
+
+static void ibus_hkrime_engine_focus_in(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  current_engine = self;
+  self->focused = TRUE;
+  hkrime_ibus_log("focus", "focus_in id=%s disabled=%d",
+                  self->has_focus_id ? self->active_focus_id : "(none)", (int)self->disabled);
+  if (self->disabled) return;
+  self->props_initialized = FALSE;
+  if (!self->session) ibus_hkrime_create_session(self);
+  ibus_engine_register_properties(engine, self->props);
+  if (g_pending_hw_commit && *g_pending_hw_commit) {
+    if (g_pending_hw_timer) {
+      g_source_remove(g_pending_hw_timer);
+      g_pending_hw_timer = 0;
+    }
+    // Delay slightly after focus_in so Wayland text-input-v3 finishes activating on target app.
+    g_pending_hw_timer = g_timeout_add(120, flush_pending_hw_commit_cb, NULL);
+  }
+  ibus_hkrime_engine_update(self);
+}
+
+static void ibus_hkrime_engine_focus_out(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  hkrime_ibus_log("focus", "focus_out id=%s was_composing=%d",
+                  self->has_focus_id ? self->active_focus_id : "(none)", (int)self->is_composing);
+  self->focused = FALSE;
+  self->has_focus_id = FALSE;
+  self->active_focus_id[0] = '\0';
+  self->auto_private = FALSE;
+  self->shift_lone_pending = FALSE;
+  self->last_commit_time_us = 0;
+  if (self->session) {
+    hk_session_editor_boundary(self->session);
+  }
+  if (g_hk_engine) {
+    hk_engine_flush(g_hk_engine);
+  }
+  self->is_composing = FALSE;
+  self->page_offset = 0;
+  self->cursor_in_page = 0;
+  self->menu_open = FALSE;
+  clear_limit_notice(self);
+  ibus_hkrime_hide_ui(self);
+}
+
+#if IBUS_CHECK_VERSION(1, 5, 29)
+static void ibus_hkrime_engine_focus_in_id(IBusEngine* engine,
+                                           const gchar* object_path,
+                                           const gchar* client) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  self->has_focus_id = (object_path && *object_path);
+  if (self->has_focus_id) {
+    g_strlcpy(self->active_focus_id, object_path, sizeof(self->active_focus_id));
+  } else {
+    self->active_focus_id[0] = '\0';
+  }
+  hkrime_ibus_log("focus", "focus_in_id path=%s client=%s",
+                  object_path ? object_path : "(null)", client ? client : "(null)");
+  ibus_hkrime_engine_focus_in(engine);
+}
+
+static void ibus_hkrime_engine_focus_out_id(IBusEngine* engine,
+                                            const gchar* object_path) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  // Wayland text-input-v3 can deliver stale focus_out_id(old_client) AFTER focus_in_id(new_client).
+  // Ignore mismatched focus_out_id so the newly focused client never loses focus or its candidate popup.
+  if (self->has_focus_id && object_path && *object_path &&
+      strcmp(self->active_focus_id, object_path) != 0) {
+    hkrime_ibus_log("focus", "focus_out_id IGNORED stale=%s active=%s",
+                    object_path, self->active_focus_id);
+    return;
+  }
+  hkrime_ibus_log("focus", "focus_out_id path=%s", object_path ? object_path : "(null)");
+  ibus_hkrime_engine_focus_out(engine);
+}
+#endif
+
+static void ibus_hkrime_engine_set_cursor_location(IBusEngine* engine,
+                                                   gint x, gint y, gint w, gint h) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (self->is_composing) {
+    hkrime_ibus_log("cursor", "rect=(%d,%d %dx%d) focused=%d", x, y, w, h, (int)self->focused);
+  }
+}
+
+static void ibus_hkrime_engine_reset(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (self->session) {
+    hk_session_editor_boundary(self->session);
+  }
+  self->is_composing = FALSE;
+  self->last_commit_time_us = 0;
+  self->page_offset = 0;
+  self->cursor_in_page = 0;
+  self->menu_open = FALSE;
+  clear_limit_notice(self);
+  ibus_hkrime_hide_ui(self);
+}
+
+static void ibus_hkrime_engine_set_content_type(IBusEngine* engine,
+                                              guint purpose,
+                                              guint hints) {
+  (void)hints;
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  self->auto_private = (purpose == IBUS_INPUT_PURPOSE_PASSWORD ||
+                        purpose == IBUS_INPUT_PURPOSE_PIN);
+  if (self->session) {
+    gboolean priv = self->auto_private || self->manual_private;
+    hk_session_set_flags(self->session, HK_FLAG_PRIVATE_MODE,
+                         priv ? HK_FLAG_PRIVATE_MODE : 0);
+  }
+}
+
+static void ibus_hkrime_engine_enable(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (!self->disabled) return;
+  self->disabled = FALSE;
+  if (self->focused) ibus_hkrime_engine_focus_in(engine);
+}
+
+static void ibus_hkrime_engine_disable(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  self->disabled = TRUE;
+  self->is_composing = FALSE;
+  self->last_commit_time_us = 0;
+  self->menu_open = FALSE;
+  self->shift_lone_pending = FALSE;
+  self->page_offset = 0;
+  self->cursor_in_page = 0;
+  clear_limit_notice(self);
+  if (self->session) {
+    hk_session_editor_boundary(self->session);
+  }
+  if (g_hk_engine) {
+    hk_engine_flush(g_hk_engine);
+  }
+  ibus_hkrime_hide_ui(self);
+}
+
+static void ibus_hkrime_engine_page_up(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (!self->focused || self->disabled || !self->lookup_visible || self->menu_open) return;
+  guint page_size = g_hkrime_page_size;
+  if (self->page_offset >= page_size) {
+    self->page_offset -= page_size;
+    self->cursor_in_page = 0;
+    ibus_hkrime_engine_update(self);
+  }
+}
+
+static void ibus_hkrime_engine_page_down(IBusEngine* engine) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (!self->focused || self->disabled || !self->lookup_visible || self->menu_open) return;
+  guint page_size = g_hkrime_page_size;
+  if (self->last_num_candidates <= self->page_offset + page_size && !self->last_has_more)
+    return;
+  self->page_offset += page_size;
+  self->cursor_in_page = 0;
+  ibus_hkrime_engine_update(self);
+}
+
+static void ibus_hkrime_engine_candidate_clicked(IBusEngine* engine,
+                                               guint index,
+                                               guint button,
+                                               guint state) {
+  (void)button;
+  (void)state;
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (!self->focused || self->disabled || !self->lookup_visible) return;
+  if (self->menu_open) {
+    activate_quick_menu_item(self, index);
+    return;
+  }
+  if (!self->session || index >= g_hkrime_page_size ||
+      self->page_offset + index >= self->last_num_candidates) return;
+  if (hk_session_select_candidate(self->session, self->page_offset + index)) {
+    self->page_offset = 0;
+    self->cursor_in_page = 0;
+    ibus_hkrime_engine_update(self);
+  }
+}
+
+static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
+                                               const gchar* prop_name,
+                                               guint prop_state) {
+  (void)prop_state;
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (!self->session) ibus_hkrime_create_session(self);
+
+  if (!g_strcmp0(prop_name, "InputMode") && self->session) {
+    uint32_t f = hk_session_get_flags(self->session);
+    hk_session_set_flags(self->session, HK_FLAG_ASCII_MODE,
+                         (f & HK_FLAG_ASCII_MODE) ? 0 : HK_FLAG_ASCII_MODE);
+    ibus_hkrime_engine_update(self);
+  } else if (!g_strcmp0(prop_name, "ScriptConvert") && self->session) {
+    uint32_t f = hk_session_get_flags(self->session);
+    hk_session_set_flags(self->session, HK_FLAG_TRADITIONAL,
+                         (f & HK_FLAG_TRADITIONAL) ? 0 : HK_FLAG_TRADITIONAL);
+    ibus_hkrime_engine_update(self);
+  } else if (!g_strcmp0(prop_name, "EmojiFilter") && self->session) {
+    uint32_t f = hk_session_get_flags(self->session);
+    uint32_t mask = HK_FLAG_EMOJI | HK_FLAG_KAOMOJI;
+    hk_session_set_flags(self->session, mask, (f & HK_FLAG_EMOJI) ? 0 : mask);
+    ibus_hkrime_engine_update(self);
+  } else if (!g_strcmp0(prop_name, "PrivateMode") && self->session) {
+    self->manual_private = !self->manual_private;
+    gboolean priv = self->auto_private || self->manual_private;
+    hk_session_set_flags(self->session, HK_FLAG_PRIVATE_MODE,
+                         priv ? HK_FLAG_PRIVATE_MODE : 0);
+    ibus_hkrime_engine_update(self);
+  } else if (!g_strcmp0(prop_name, "Handwriting")) {
+    spawn_handwriting_pad();
+  } else if (!g_strcmp0(prop_name, "Symbols")) {
+    spawn_symbols_panel();
+  } else if (!g_strcmp0(prop_name, "Preferences")) {
+    spawn_setup_window();
+  } else if (!g_strcmp0(prop_name, "deploy")) {
+    // Destroy live session first so hk_engine_deploy can safely reload
+    if (self->session) {
+      hk_session_destroy(self->session);
+      self->session = NULL;
+    }
+    ibus_hkrime_hide_ui(self);
+    ibus_hkrime_start(TRUE);
+    ibus_hkrime_create_session(self);
+    ibus_hkrime_engine_update(self);
+  } else if (!g_strcmp0(prop_name, "sync")) {
+    if (g_hk_engine) {
+      gboolean ok = hk_engine_flush(g_hk_engine);
+      ibus_hkrime_notify(ok ? HKRIME_UPDATE_SUCCESS : HKRIME_UPDATE_FAILURE);
+    }
+  }
+}
+
+static void ibus_hkrime_engine_init(IBusHkrimeEngine* self) {
+  ibus_hkrime_create_session(self);
+  if (!current_engine) current_engine = self;
+
+  self->table = ibus_lookup_table_new(g_hkrime_page_size, 0, TRUE, FALSE);
+  g_object_ref_sink(self->table);
+
+  self->props = ibus_prop_list_new();
+  g_object_ref_sink(self->props);
+
+  IBusProperty* prop;
+  prop = ibus_property_new("InputMode", PROP_TYPE_NORMAL,
+                           ibus_text_new_from_static_string("中文"),
+                           IBUS_HKRIME_ICONS_DIR "/zh.png",
+                           ibus_text_new_from_static_string("中 ↔ A"),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("Handwriting", PROP_TYPE_NORMAL,
+                           ibus_text_new_from_static_string("手写输入"),
+                           IBUS_HKRIME_ICONS_DIR "/pen.png",
+                           ibus_text_new_from_static_string("手写板 (Ctrl+Alt+H)"),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("Symbols", PROP_TYPE_NORMAL,
+                           ibus_text_new_from_static_string("符号与表情"),
+                           NULL,
+                           ibus_text_new_from_static_string("符号与表情面板 (F4 / Ctrl+Alt+;)"),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("SepOptions", PROP_TYPE_SEPARATOR,
+                           NULL, NULL, NULL, FALSE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("ScriptConvert", PROP_TYPE_TOGGLE,
+                           ibus_text_new_from_static_string("繁体输出"),
+                           NULL, ibus_text_new_from_static_string(_("Traditional Chinese output")),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("EmojiFilter", PROP_TYPE_TOGGLE,
+                           ibus_text_new_from_static_string("Emoji 联想"),
+                           NULL, ibus_text_new_from_static_string(_("Emoji candidate filter")),
+                           TRUE, TRUE, PROP_STATE_CHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("PrivateMode", PROP_TYPE_TOGGLE,
+                           ibus_text_new_from_static_string("无痕模式"),
+                           NULL, ibus_text_new_from_static_string("开启后不记录用户词库、神经学习与个人语料"),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("SepActions", PROP_TYPE_SEPARATOR,
+                           NULL, NULL, NULL, FALSE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("Preferences", PROP_TYPE_NORMAL,
+                           ibus_text_new_from_static_string("首选项"),
+                           NULL, ibus_text_new_from_static_string(_("HKRIME preferences")),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("deploy", PROP_TYPE_NORMAL,
+                           ibus_text_new_from_static_string("部署"),
+                           IBUS_HKRIME_ICONS_DIR "/reload.png",
+                           ibus_text_new_from_static_string(_("Deploy")),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+
+  prop = ibus_property_new("sync", PROP_TYPE_NORMAL,
+                           ibus_text_new_from_static_string("同步"),
+                           IBUS_HKRIME_ICONS_DIR "/sync.png",
+                           ibus_text_new_from_static_string(_("Sync data")),
+                           TRUE, TRUE, PROP_STATE_UNCHECKED, NULL);
+  ibus_prop_list_append(self->props, prop);
+}
+
+static void ibus_hkrime_engine_destroy(IBusHkrimeEngine* self) {
+  if (current_engine == self) current_engine = NULL;
+  clear_limit_notice(self);
+  if (self->session) {
+    hk_session_destroy(self->session);
+    self->session = NULL;
+  }
+  if (self->table) {
+    g_object_unref(self->table);
+    self->table = NULL;
+  }
+  if (self->props) {
+    g_object_unref(self->props);
+    self->props = NULL;
+  }
+  ((IBusObjectClass*)ibus_hkrime_engine_parent_class)->destroy((IBusObject*)self);
+}
+
+static void ibus_hkrime_engine_class_init(IBusHkrimeEngineClass* klass) {
+  IBusObjectClass* ibus_object_class = IBUS_OBJECT_CLASS(klass);
+  IBusEngineClass* engine_class = IBUS_ENGINE_CLASS(klass);
+
+  ibus_object_class->destroy = (IBusObjectDestroyFunc)ibus_hkrime_engine_destroy;
+  engine_class->process_key_event = ibus_hkrime_engine_process_key_event;
+  engine_class->focus_in = ibus_hkrime_engine_focus_in;
+  engine_class->focus_out = ibus_hkrime_engine_focus_out;
+#if IBUS_CHECK_VERSION(1, 5, 29)
+  engine_class->focus_in_id = ibus_hkrime_engine_focus_in_id;
+  engine_class->focus_out_id = ibus_hkrime_engine_focus_out_id;
+#endif
+  engine_class->set_cursor_location = ibus_hkrime_engine_set_cursor_location;
+  engine_class->reset = ibus_hkrime_engine_reset;
+  engine_class->enable = ibus_hkrime_engine_enable;
+  engine_class->disable = ibus_hkrime_engine_disable;
+  engine_class->property_activate = ibus_hkrime_engine_property_activate;
+  engine_class->candidate_clicked = ibus_hkrime_engine_candidate_clicked;
+  engine_class->page_up = ibus_hkrime_engine_page_up;
+  engine_class->page_down = ibus_hkrime_engine_page_down;
+  engine_class->set_content_type = ibus_hkrime_engine_set_content_type;
+}
+
+static void schema_method(GDBusConnection* connection, const gchar* sender,
+                          const gchar* path, const gchar* interface, const gchar* method,
+                          GVariant* params, GDBusMethodInvocation* call, gpointer data) {
+  (void)connection;
+  (void)sender;
+  (void)path;
+  (void)interface;
+  (void)data;
+  IBusHkrimeEngine* self = current_engine;
+  if (!self || self->disabled || !g_hk_engine) {
+    g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_BUSY,
+                                                  "输入引擎尚未就绪");
+    return;
+  }
+  if (!self->session) ibus_hkrime_create_session(self);
+  if (!self->session) {
+    g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                                  "无法创建会话");
+    return;
+  }
+
+  if (!strcmp(method, "RecognizeHandwriting")) {
+    GVariantIter* pts_iter = NULL;
+    GVariantIter* lens_iter = NULL;
+    guint32 max_cands = 10;
+    g_variant_get(params, "(adauu)", &pts_iter, &lens_iter, &max_cands);
+    if (max_cands == 0) max_cands = 10;
+    if (max_cands > 32) max_cands = 32;
+
+    gsize n_pts = g_variant_iter_n_children(pts_iter);
+    gsize n_strokes = g_variant_iter_n_children(lens_iter);
+    float* xy = g_new0(float, n_pts > 0 ? n_pts : 1);
+    uint32_t* slens = g_new0(uint32_t, n_strokes > 0 ? n_strokes : 1);
+    gdouble dval = 0.0;
+    gsize idx = 0;
+    while (g_variant_iter_loop(pts_iter, "d", &dval) && idx < n_pts) {
+      xy[idx++] = (float)dval;
+    }
+    guint32 uval = 0;
+    idx = 0;
+    guint64 total_pairs = 0;
+    while (g_variant_iter_loop(lens_iter, "u", &uval) && idx < n_strokes) {
+      slens[idx++] = (uint32_t)uval;
+      total_pairs += uval;
+    }
+    g_variant_iter_free(pts_iter);
+    g_variant_iter_free(lens_iter);
+
+    HkHandwriting* hw = ibus_hkrime_get_handwriting();
+    GVariantBuilder builder;
+    g_variant_builder_init(&builder, G_VARIANT_TYPE("a(ssd)"));
+    // Bounds check: prevent heap over-read on xy if sum(slens) * 2 > n_pts.
+    if (hw && n_strokes > 0 && n_pts >= 2 && (n_pts % 2 == 0) &&
+        total_pairs > 0 && total_pairs <= (guint64)(n_pts / 2)) {
+      HkHwCandidate cands[32];
+      memset(cands, 0, sizeof(cands));
+      uint32_t got = hk_hw_recognize_with_session(
+          hw, self->session, xy, slens, (uint32_t)n_strokes, max_cands, cands);
+      for (uint32_t i = 0; i < got; ++i) {
+        const char* txt = cands[i].text ? cands[i].text : "";
+        const char* rdg = (self->session && *txt)
+                              ? hk_session_query_text_reading(self->session, txt)
+                              : "";
+        if (!rdg) rdg = "";
+        g_variant_builder_add(&builder, "(ssd)", txt, rdg, (gdouble)cands[i].score);
+      }
+    }
+    g_free(xy);
+    g_free(slens);
+    g_dbus_method_invocation_return_value(call, g_variant_new("(a(ssd))", &builder));
+    return;
+  }
+
+  if (!strcmp(method, "QueueCommit")) {
+    const char* text = NULL;
+    g_variant_get(params, "(&s)", &text);
+    // QueueCommit is called by standalone GTK4 tool windows (e.g. ibus-symbols-hkrime)
+    // which hold Wayland focus while clicked; always queue for flush on target focus_in
+    // so we never accidentally commit back into the tool's own search entry.
+    if (text && *text) {
+      gsize add_len = strlen(text);
+      gsize cur_len = g_pending_hw_commit ? strlen(g_pending_hw_commit) : 0;
+      if (cur_len + add_len <= HKRIME_MAX_PENDING_COMMIT_BYTES) {
+        if (cur_len > 0) {
+          gchar* joined = g_strconcat(g_pending_hw_commit, text, NULL);
+          g_free(g_pending_hw_commit);
+          g_pending_hw_commit = joined;
+        } else {
+          g_clear_pointer(&g_pending_hw_commit, g_free);
+          g_pending_hw_commit = g_strdup(text);
+        }
+        g_pending_hw_commit_time_us = g_get_monotonic_time();
+      }
+    }
+    g_dbus_method_invocation_return_value(call, g_variant_new("(b)", FALSE));
+    return;
+  }
+
+  if (!strcmp(method, "ClearPendingCommit")) {
+    g_clear_pointer(&g_pending_hw_commit, g_free);
+    g_pending_hw_commit_time_us = 0;
+    g_dbus_method_invocation_return_value(call, NULL);
+    return;
+  }
+
+  if (!strcmp(method, "CommitHandwriting")) {
+    const char* text = NULL;
+    g_variant_get(params, "(&s)", &text);
+    gboolean immediate = FALSE;
+    if (text && *text) {
+      if (self->focused && !self->disabled) {
+        if (self->session) {
+          if (self->is_composing) {
+            hk_session_reset(self->session);
+            self->is_composing = FALSE;
+            ibus_hkrime_hide_ui(self);
+          }
+          hk_session_editor_boundary(self->session);
+        }
+        IBusText* itext = ibus_text_new_from_string(text);
+        ibus_engine_commit_text((IBusEngine*)self, itext);
+        immediate = TRUE;
+      } else {
+        g_clear_pointer(&g_pending_hw_commit, g_free);
+        g_pending_hw_commit = g_strndup(text, HKRIME_MAX_PENDING_COMMIT_BYTES);
+        g_pending_hw_commit_time_us = g_get_monotonic_time();
+        immediate = FALSE;
+      }
+    }
+    g_dbus_method_invocation_return_value(call, g_variant_new("(b)", immediate));
+    return;
+  }
+
+  if (!strcmp(method, "Select")) {
+    const char* id = NULL;
+    g_variant_get(params, "(&s)", &id);
+    if (!hkrime_schema_enabled(id)) {
+      g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                                                    "方案尚未启用或编译");
+      return;
+    }
+    if (strcmp(self->current_schema, id) != 0) {
+      if (!hk_session_select_schema(self->session, id)) {
+        g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                                      "切换方案失败");
+        return;
+      }
+      g_strlcpy(self->current_schema, id, sizeof(self->current_schema));
+      hkrime_apply_preferences(self->session, id);
+      hkrime_remember_schema(id);
+      self->page_offset = 0;
+      self->cursor_in_page = 0;
+      ibus_hkrime_hide_ui(self);
+      ibus_hkrime_engine_update(self);
+    }
+  }
+
+  uint32_t flags = hk_session_get_flags(self->session);
+  g_dbus_method_invocation_return_value(
+      call, g_variant_new("(sbb)", self->current_schema,
+                          (flags & HK_FLAG_GRAMMAR) != 0,
+                          (flags & HK_FLAG_NEURAL_MANDARIN) != 0));
+}
+
+void ibus_hkrime_register_schemas(GDBusConnection* bus) {
+  static const GDBusInterfaceVTable vtable = { .method_call = schema_method };
+  const char* xml =
+      "<node><interface name='im.hkrime.Hkrime.Schemas'>"
+      "<method name='Current'><arg type='s' direction='out'/>"
+      "<arg type='b' direction='out'/><arg type='b' direction='out'/></method>"
+      "<method name='Select'><arg type='s' direction='in'/><arg type='s' direction='out'/>"
+      "<arg type='b' direction='out'/><arg type='b' direction='out'/></method>"
+      "<method name='RecognizeHandwriting'>"
+      "<arg type='ad' direction='in'/><arg type='au' direction='in'/><arg type='u' direction='in'/>"
+      "<arg type='a(ssd)' direction='out'/></method>"
+      "<method name='CommitHandwriting'>"
+      "<arg type='s' direction='in'/><arg type='b' direction='out'/></method>"
+      "<method name='QueueCommit'>"
+      "<arg type='s' direction='in'/><arg type='b' direction='out'/></method>"
+      "<method name='ClearPendingCommit'/>"
+      "</interface></node>";
+  GError* error = NULL;
+  GDBusNodeInfo* info = g_dbus_node_info_new_for_xml(xml, &error);
+  if (!info || !g_dbus_connection_register_object(bus, "/im/hkrime/Hkrime/Schemas",
+                                                  info->interfaces[0], &vtable, NULL, NULL, &error)) {
+    g_warning("Could not register schema controls: %s", error ? error->message : "unknown");
+    if (error) g_error_free(error);
+  }
+  if (info) g_dbus_node_info_unref(info);
+}
