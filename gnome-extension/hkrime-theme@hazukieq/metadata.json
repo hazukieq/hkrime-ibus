@@ -1,0 +1,8 @@
+{
+  "uuid": "hkrime-theme@hazukieq",
+  "name": "hkrime IBus Candidate Theme",
+  "description": "Port of Android hkrime ThemeTokens color palettes for GNOME Shell IBus candidate popup with live switching and automatic dark-mode derivation.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "settings-schema": "org.gnome.shell.extensions.hkrime-theme",
+  "version": 1
+}
