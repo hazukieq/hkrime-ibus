@@ -1,0 +1,558 @@
+#!/usr/bin/python3
+"""Native GNOME (GTK4 + Libadwaita 1.x) Symbol & Emoji picker for ibus-hkrime.
+
+Cross-DE (GNOME / KDE / Wayland / X11), aligned with Android SymbolRepository
+and Windows 11 / macOS modern grid UX.
+Uses virtualized Gtk.GridView + Gtk.SignalListItemFactory for instant 0ms tab
+switching even on 1,200+ emojis, and never auto-hides after selection.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+
+
+BUS_NAME = "im.hkrime.Hkrime"
+OBJ_PATH = "/im/hkrime/Hkrime/Schemas"
+IFACE_NAME = "im.hkrime.Hkrime.Schemas"
+
+SYSTEM_SYMBOLS_DIR = Path("/usr/share/ibus-hkrime/symbols")
+USER_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ibus" / "hkrime"
+USER_SYMBOLS_DIR = USER_CONFIG_DIR / "symbols"
+RECENT_FILE = USER_CONFIG_DIR / "recent_symbols.json"
+MAX_RECENT = 42
+
+LEADING_ORDER_RE = re.compile(r"^\d+[._\-\s]+")
+ASCII_BADGE_SET = set(",.?!:;\"'()[]{}<>#*-_~/\\|+=@$%^&`")
+
+CSS = """
+.sym-tab-strip {
+    padding: 6px 10px;
+}
+button.sym-tab-btn {
+    padding: 4px 10px;
+    min-height: 30px;
+    min-width: 0;
+    border-radius: 999px;
+    font-size: 0.95em;
+    font-weight: 500;
+}
+button.sym-tab-btn.suggested-action {
+    font-weight: 600;
+}
+gridview.sym-grid {
+    padding: 8px 10px 12px 10px;
+    background: transparent;
+}
+gridview.sym-grid > child {
+    padding: 3px;
+    background: transparent;
+}
+gridview.sym-grid > child:hover,
+gridview.sym-grid > child:selected {
+    background: transparent;
+}
+button.sym-cell {
+    min-width: 42px;
+    min-height: 42px;
+    padding: 4px 6px;
+    border-radius: 10px;
+    background-color: alpha(@window_fg_color, 0.04);
+    transition: background-color 100ms ease;
+}
+button.sym-cell:hover {
+    background-color: alpha(@accent_bg_color, 0.16);
+}
+button.sym-cell:active {
+    background-color: alpha(@accent_bg_color, 0.28);
+}
+.sym-glyph {
+    font-size: 1.35em;
+}
+.sym-glyph-wide {
+    font-size: 0.95em;
+}
+.sym-badge {
+    font-size: 0.65em;
+    opacity: 0.58;
+}
+/* Subtle responsive scale-up on wider windows (Libadwaita Breakpoint) */
+window.sym-lg button.sym-cell {
+    min-width: 46px;
+    min-height: 46px;
+    padding: 5px 7px;
+}
+window.sym-lg .sym-glyph {
+    font-size: 1.45em;
+}
+window.sym-lg .sym-glyph-wide {
+    font-size: 1.0em;
+}
+"""
+
+
+class SymbolEntry(GObject.Object):
+    __gtype_name__ = "HkrimeSymbolEntry"
+
+    def __init__(self, text: str, badge: str | None = None, category: str = "", is_wide: bool = False):
+        super().__init__()
+        self.text = text
+        self.badge = badge
+        self.category = category
+        self.is_wide = is_wide
+
+
+@dataclass
+class SymbolCategory:
+    title: str
+    sort_key: str
+    items: list[SymbolEntry]
+    is_wide: bool = False
+
+
+_ibus_conn: Gio.DBusConnection | None = None
+
+
+def _get_ibus_conn() -> Gio.DBusConnection | None:
+    global _ibus_conn
+    if _ibus_conn is not None and not _ibus_conn.is_closed():
+        return _ibus_conn
+    try:
+        address = os.environ.get("IBUS_ADDRESS") or subprocess.check_output(
+            ["ibus", "address"], text=True, timeout=2, stderr=subprocess.DEVNULL
+        ).strip()
+        _ibus_conn = Gio.DBusConnection.new_for_address_sync(
+            address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        return _ibus_conn
+    except Exception:
+        _ibus_conn = None
+        return None
+
+
+def _ibus_dbus_call_async(method: str, params: GLib.Variant | None, reply_type: str | None) -> None:
+    global _ibus_conn
+    conn = _get_ibus_conn()
+    if conn is None:
+        return
+    try:
+        conn.call(
+            BUS_NAME,
+            OBJ_PATH,
+            IFACE_NAME,
+            method,
+            params,
+            GLib.VariantType.new(reply_type) if reply_type else None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2500,
+            None,
+            None,
+            None,
+        )
+    except Exception:
+        _ibus_conn = None
+
+
+def queue_commit(text: str) -> None:
+    if not text:
+        return
+    _ibus_dbus_call_async("QueueCommit", GLib.Variant("(s)", (text,)), "(b)")
+
+
+def clear_pending_commit() -> None:
+    _ibus_dbus_call_async("ClearPendingCommit", None, None)
+
+
+def _is_comment(line: str) -> bool:
+    if not line.startswith("#") or len(line) == 1:
+        return False
+    nxt = line[1]
+    return nxt not in ("\t", "\ufe0f", "\u20e3")
+
+
+def _infer_badge(title: str, token: str) -> str | None:
+    if title == "常用" and token in {",", ":", "*", "#", ";", "?", "!"}:
+        return "英"
+    if title == "英文" and token in ASCII_BADGE_SET:
+        return "英"
+    return None
+
+
+def parse_symbol_txt(path: Path) -> SymbolCategory:
+    stem = path.stem
+    title = LEADING_ORDER_RE.sub("", stem) or stem
+    split_by_line = False
+    explicit_badge: str | None = None
+    raw_items: list[tuple[str, str | None]] = []
+
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        content = ""
+
+    for raw in content.splitlines():
+        trimmed = raw.strip()
+        if not trimmed:
+            continue
+        if _is_comment(trimmed):
+            directive = trimmed[1:].strip()
+            low = directive.lower()
+            if low in ("split: line", "split:line"):
+                split_by_line = True
+            elif low.startswith("badge:"):
+                b = directive.split(":", 1)[1].strip()
+                explicit_badge = b or None
+            continue
+        if split_by_line or "\t" in trimmed:
+            if "\t" in trimmed:
+                txt, b = trimmed.split("\t", 1)
+                txt = txt.strip()
+                badge = b.strip() or explicit_badge
+            else:
+                txt, badge = trimmed, explicit_badge
+            if txt:
+                raw_items.append((txt, badge))
+        else:
+            for tok in trimmed.split():
+                if not tok:
+                    continue
+                badge = explicit_badge or _infer_badge(title, tok)
+                raw_items.append((tok, badge))
+
+    is_wide = split_by_line or (title in ("颜文", "网络"))
+    entries = [
+        SymbolEntry(text=t, badge=b, category=title, is_wide=is_wide or len(t) > 3)
+        for t, b in raw_items
+    ]
+    return SymbolCategory(title=title, sort_key=stem, items=entries, is_wide=is_wide)
+
+
+def load_categories() -> list[SymbolCategory]:
+    by_title: dict[str, SymbolCategory] = {}
+    for directory in (SYSTEM_SYMBOLS_DIR, USER_SYMBOLS_DIR):
+        if not directory.is_dir():
+            continue
+        for f in sorted(directory.glob("*.txt")):
+            cat = parse_symbol_txt(f)
+            if cat.items:
+                by_title[cat.title] = cat
+    return sorted(by_title.values(), key=lambda c: c.sort_key)
+
+
+def load_recent() -> list[str]:
+    try:
+        data = json.loads(RECENT_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x) for x in data if isinstance(x, str) and x][:MAX_RECENT]
+    except Exception:
+        pass
+    return []
+
+
+def save_recent(items: list[str]) -> None:
+    try:
+        USER_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        RECENT_FILE.write_text(
+            json.dumps(items[:MAX_RECENT], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+class SymbolsWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="符号与表情")
+        self.set_default_size(520, 420)
+        self.set_size_request(360, 300)
+        self.set_resizable(True)
+
+        # Subtle Libadwaita responsive breakpoint on wider windows.
+        bp_lg = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("min-width: 760sp"))
+        bp_lg.connect("apply", lambda _b: self.add_css_class("sym-lg"))
+        bp_lg.connect("unapply", lambda _b: self.remove_css_class("sym-lg"))
+        self.add_breakpoint(bp_lg)
+
+        self._categories = load_categories()
+        self._recent = load_recent()
+        self._active_tab = "常用" if any(c.title == "常用" for c in self._categories) else (
+            self._categories[0].title if self._categories else "最近"
+        )
+        self._tab_buttons: dict[str, Gtk.Button] = {}
+
+        toolbar_view = Adw.ToolbarView()
+
+        # Top bar: Adw.HeaderBar with integrated SearchEntry (GNOME HIG)
+        header = Adw.HeaderBar()
+        self._search = Gtk.SearchEntry(placeholder_text="搜索符号 / 颜文字 / 分类…")
+        self._search.set_hexpand(True)
+        self._search.set_max_width_chars(30)
+        self._search.connect("search-changed", self._on_search_changed)
+        header.set_title_widget(self._search)
+        toolbar_view.add_top_bar(header)
+
+        # Category pill strip: PolicyType.EXTERNAL hides scrollbar completely
+        # so it never overlaps/blocks tab clicks, while still scrolling if narrowed.
+        self._tab_scroll = Gtk.ScrolledWindow()
+        self._tab_scroll.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self._tab_scroll.set_propagate_natural_height(True)
+        self._tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+        self._tab_box.add_css_class("sym-tab-strip")
+        self._tab_scroll.set_child(self._tab_box)
+
+        # Support mouse wheel horizontal scrolling on narrow windows
+        wheel_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        wheel_ctrl.connect("scroll", self._on_tab_wheel)
+        self._tab_scroll.add_controller(wheel_ctrl)
+
+        # Virtualized Gtk.GridView (renders only visible cells -> instant 0ms tab switch)
+        self._store = Gio.ListStore.new(SymbolEntry)
+        self._selection = Gtk.NoSelection.new(self._store)
+
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self._on_factory_setup)
+        factory.connect("bind", self._on_factory_bind)
+
+        self._grid = Gtk.GridView.new(self._selection, factory)
+        self._grid.add_css_class("sym-grid")
+        self._grid.set_single_click_activate(False)
+        self._grid.set_max_columns(16)
+        self._grid.set_min_columns(3)
+
+        self._grid_scroll = Gtk.ScrolledWindow()
+        self._grid_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self._grid_scroll.set_vexpand(True)
+        self._grid_scroll.set_child(self._grid)
+
+        self._empty_label = Gtk.Label()
+        self._empty_label.add_css_class("dim-label")
+        self._empty_label.set_vexpand(True)
+        self._empty_label.set_valign(Gtk.Align.CENTER)
+
+        self._content_stack = Gtk.Stack()
+        self._content_stack.set_vexpand(True)
+        self._content_stack.add_named(self._grid_scroll, "grid")
+        self._content_stack.add_named(self._empty_label, "empty")
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        body.append(self._tab_scroll)
+        body.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        body.append(self._content_stack)
+        toolbar_view.set_content(body)
+        self.set_content(toolbar_view)
+
+        # Esc closes only when explicitly pressed by user
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self._build_tabs()
+        self._populate_grid()
+
+    def _on_tab_wheel(self, _ctrl, _dx, dy):
+        hadj = self._tab_scroll.get_hadjustment()
+        if hadj:
+            hadj.set_value(hadj.get_value() + dy * 36.0)
+            return True
+        return False
+
+    def _on_factory_setup(self, _factory, list_item: Gtk.ListItem):
+        btn = Gtk.Button()
+        btn.add_css_class("flat")
+        btn.add_css_class("sym-cell")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+
+        glyph = Gtk.Label()
+        badge = Gtk.Label()
+        badge.add_css_class("sym-badge")
+
+        box.append(glyph)
+        box.append(badge)
+        btn.set_child(box)
+        btn.connect("clicked", self._on_cell_clicked)
+
+        btn._glyph_label = glyph
+        btn._badge_label = badge
+        btn._symbol_text = ""
+        list_item.set_child(btn)
+
+    def _on_factory_bind(self, _factory, list_item: Gtk.ListItem):
+        entry: SymbolEntry = list_item.get_item()
+        btn = list_item.get_child()
+        btn._symbol_text = entry.text
+
+        glyph: Gtk.Label = btn._glyph_label
+        glyph.set_text(entry.text)
+        if entry.is_wide:
+            glyph.remove_css_class("sym-glyph")
+            glyph.add_css_class("sym-glyph-wide")
+        else:
+            glyph.remove_css_class("sym-glyph-wide")
+            glyph.add_css_class("sym-glyph")
+
+        badge: Gtk.Label = btn._badge_label
+        if entry.badge:
+            badge.set_text(entry.badge)
+            badge.set_visible(True)
+        else:
+            badge.set_visible(False)
+
+    def _on_cell_clicked(self, btn):
+        txt = getattr(btn, "_symbol_text", "")
+        if txt:
+            self._on_symbol_clicked(txt)
+
+    def _build_tabs(self):
+        child = self._tab_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._tab_box.remove(child)
+            child = nxt
+        self._tab_buttons.clear()
+
+        titles = ["最近"] + [c.title for c in self._categories]
+        for title in titles:
+            btn = Gtk.Button(label=title)
+            btn.add_css_class("sym-tab-btn")
+            if title == self._active_tab:
+                btn.add_css_class("suggested-action")
+            else:
+                btn.add_css_class("flat")
+            btn.connect("clicked", self._on_tab_clicked, title)
+            self._tab_box.append(btn)
+            self._tab_buttons[title] = btn
+
+    def _on_tab_clicked(self, _btn, title: str):
+        self._active_tab = title
+        for t, b in self._tab_buttons.items():
+            if t == title:
+                b.remove_css_class("flat")
+                b.add_css_class("suggested-action")
+            else:
+                b.remove_css_class("suggested-action")
+                b.add_css_class("flat")
+        if self._search.get_text():
+            self._search.set_text("")
+        else:
+            self._populate_grid()
+
+    def _on_search_changed(self, _entry):
+        self._populate_grid()
+
+    def _populate_grid(self):
+        query = self._search.get_text().strip().lower()
+        entries: list[SymbolEntry] = []
+        wide_mode = False
+
+        if query:
+            seen: set[str] = set()
+            for cat in self._categories:
+                cat_match = query in cat.title.lower()
+                for it in cat.items:
+                    if it.text in seen:
+                        continue
+                    if (
+                        cat_match
+                        or query in it.text.lower()
+                        or (it.badge and query in it.badge.lower())
+                    ):
+                        seen.add(it.text)
+                        entries.append(it)
+                    if len(entries) >= 300:
+                        break
+                if len(entries) >= 300:
+                    break
+            wide_mode = any(e.is_wide for e in entries[:8])
+        elif self._active_tab == "最近":
+            entries = [SymbolEntry(text=t, is_wide=len(t) > 3) for t in self._recent]
+            wide_mode = any(e.is_wide for e in entries[:8])
+        else:
+            for cat in self._categories:
+                if cat.title == self._active_tab:
+                    entries = cat.items
+                    wide_mode = cat.is_wide
+                    break
+
+        if not entries:
+            self._empty_label.set_text(
+                "暂无最近使用记录" if self._active_tab == "最近" and not query else "未找到匹配符号"
+            )
+            self._content_stack.set_visible_child_name("empty")
+            return
+
+        if wide_mode:
+            self._grid.set_max_columns(8)
+            self._grid.set_min_columns(2)
+        else:
+            self._grid.set_max_columns(16)
+            self._grid.set_min_columns(3)
+
+        self._store.splice(0, self._store.get_n_items(), entries)
+        self._content_stack.set_visible_child_name("grid")
+
+        vadj = self._grid_scroll.get_vadjustment()
+        if vadj:
+            vadj.set_value(0)
+
+    def _on_symbol_clicked(self, text: str):
+        self._recent = [text] + [x for x in self._recent if x != text]
+        self._recent = self._recent[:MAX_RECENT]
+        save_recent(self._recent)
+        queue_commit(text)
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        return False
+
+
+class SymbolsApp(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="im.hkrime.Symbols",
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self._win: SymbolsWindow | None = None
+
+    def do_activate(self):
+        if self._win is None:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS.encode("utf-8"))
+            display = Gdk.Display.get_default()
+            if display:
+                Gtk.StyleContext.add_provider_for_display(
+                    display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+            self._win = SymbolsWindow(self)
+        self._win.present()
+        # Do not auto-focus the search entry on launch so IBus doesn't attach to it.
+        self._win.set_focus(None)
+
+
+def main() -> int:
+    app = SymbolsApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

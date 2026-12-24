@@ -1,0 +1,522 @@
+#!/usr/bin/python3
+"""Native GTK4 + Libadwaita 1.x Desktop Handwriting Pad for ibus-hkrime.
+
+Classic Sogou / Microsoft IME Pad desktop split layout:
+- Left: square Mi-zi-ge writing canvas (strokes stay visible while you inspect
+  candidates — never auto-wiped out from under you!) + Undo-Stroke / Clear.
+- Right: clean 3x3 candidate grid (1..9 keys, Enter/Space picks #1, zero
+  horizontal scroll). Picking any candidate queues it for commit and clears
+  the canvas for the next character; window never auto-hides.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+
+BUS_NAME = "im.hkrime.Hkrime"
+OBJ_PATH = "/im/hkrime/Hkrime/Schemas"
+IFACE_NAME = "im.hkrime.Hkrime.Schemas"
+
+PREVIEW_DEBOUNCE_MS = 100
+
+CSS = """
+.hw-canvas-frame {
+    background-color: @view_bg_color;
+    border-radius: 12px;
+    border: 1px solid @borders;
+}
+button.hw-grid-cell {
+    padding: 4px 4px;
+    min-width: 66px;
+    min-height: 66px;
+    border-radius: 10px;
+    background-color: alpha(@window_fg_color, 0.045);
+    transition: background-color 100ms ease;
+}
+button.hw-grid-cell:hover {
+    background-color: alpha(@accent_bg_color, 0.16);
+}
+button.hw-grid-cell:active {
+    background-color: alpha(@accent_bg_color, 0.28);
+}
+button.hw-grid-cell.suggested-action {
+    font-weight: 600;
+}
+button.hw-grid-cell:disabled {
+    background-color: alpha(@window_fg_color, 0.02);
+    opacity: 0.35;
+}
+.hw-cell-char {
+    font-size: 1.55em;
+    font-weight: 600;
+}
+.hw-cell-rdg {
+    font-size: 0.72em;
+    opacity: 0.65;
+}
+.hw-cell-idx {
+    font-size: 0.66em;
+    opacity: 0.45;
+}
+"""
+
+_ibus_conn: Gio.DBusConnection | None = None
+
+
+def _get_ibus_conn() -> Gio.DBusConnection | None:
+    global _ibus_conn
+    if _ibus_conn is not None and not _ibus_conn.is_closed():
+        return _ibus_conn
+    try:
+        address = os.environ.get("IBUS_ADDRESS") or subprocess.check_output(
+            ["ibus", "address"], text=True, timeout=2, stderr=subprocess.DEVNULL
+        ).strip()
+        _ibus_conn = Gio.DBusConnection.new_for_address_sync(
+            address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        return _ibus_conn
+    except Exception:
+        _ibus_conn = None
+        return None
+
+
+def recognize_strokes_async(
+    strokes: list[list[tuple[float, float]]],
+    max_cands: int,
+    on_done,
+) -> None:
+    global _ibus_conn
+    xy: list[float] = []
+    lens: list[int] = []
+    for st in strokes:
+        if not st:
+            continue
+        lens.append(len(st))
+        for x, y in st:
+            xy.append(float(x))
+            xy.append(float(y))
+    if not lens:
+        on_done([])
+        return
+    conn = _get_ibus_conn()
+    if conn is None:
+        on_done(None)
+        return
+
+    def _cb(src, res, _data):
+        global _ibus_conn
+        try:
+            reply = src.call_finish(res)
+            (cands,) = reply.unpack()
+            on_done(list(cands))
+        except Exception:
+            _ibus_conn = None
+            on_done(None)
+
+    try:
+        conn.call(
+            BUS_NAME,
+            OBJ_PATH,
+            IFACE_NAME,
+            "RecognizeHandwriting",
+            GLib.Variant("(adauu)", (xy, lens, max_cands)),
+            GLib.VariantType.new("(a(ssd))"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2500,
+            None,
+            _cb,
+            None,
+        )
+    except Exception:
+        _ibus_conn = None
+        on_done(None)
+
+
+def queue_commit_async(text: str) -> None:
+    global _ibus_conn
+    if not text:
+        return
+    conn = _get_ibus_conn()
+    if conn is None:
+        return
+    try:
+        conn.call(
+            BUS_NAME,
+            OBJ_PATH,
+            IFACE_NAME,
+            "QueueCommit",
+            GLib.Variant("(s)", (text,)),
+            GLib.VariantType.new("(b)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2500,
+            None,
+            None,
+            None,
+        )
+    except Exception:
+        _ibus_conn = None
+
+
+class HandwritingCanvas(Gtk.DrawingArea):
+    def __init__(self, on_stroke_start, on_stroke_end):
+        super().__init__()
+        self._on_stroke_start = on_stroke_start
+        self._on_stroke_end = on_stroke_end
+        self.strokes: list[list[tuple[float, float]]] = []
+        self._active: list[tuple[float, float]] | None = None
+        self._drag_origin = (0.0, 0.0)
+
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.set_content_width(248)
+        self.set_content_height(248)
+        self.add_css_class("hw-canvas-frame")
+        self.set_draw_func(self._draw)
+
+        drag = Gtk.GestureDrag.new()
+        drag.set_button(1)
+        drag.connect("drag-begin", self._on_begin)
+        drag.connect("drag-update", self._on_update)
+        drag.connect("drag-end", self._on_end)
+        self.add_controller(drag)
+
+    def _on_begin(self, _gesture, x: float, y: float):
+        self._drag_origin = (x, y)
+        self._active = [(x, y)]
+        self.strokes.append(self._active)
+        self._on_stroke_start()
+        self.queue_draw()
+
+    def _on_update(self, _gesture, dx: float, dy: float):
+        if self._active is None:
+            return
+        nx = self._drag_origin[0] + dx
+        ny = self._drag_origin[1] + dy
+        lx, ly = self._active[-1]
+        if math.hypot(nx - lx, ny - ly) >= 2.0:
+            self._active.append((nx, ny))
+            self.queue_draw()
+
+    def _on_end(self, _gesture, dx: float, dy: float):
+        if self._active is not None:
+            nx = self._drag_origin[0] + dx
+            ny = self._drag_origin[1] + dy
+            lx, ly = self._active[-1]
+            if math.hypot(nx - lx, ny - ly) >= 1.5:
+                self._active.append((nx, ny))
+            self._active = None
+            self.queue_draw()
+            self._on_stroke_end()
+
+    def pop_stroke(self) -> bool:
+        if not self.strokes:
+            return False
+        self.strokes.pop()
+        self.queue_draw()
+        return True
+
+    def clear(self):
+        self.strokes.clear()
+        self._active = None
+        self.queue_draw()
+
+    def _draw(self, _area, cr: cairo.Context, width: int, height: int):
+        fg = self.get_color()
+        # Subtle Mi-zi-ge guide lines adapting automatically to Light/Dark theme
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.06)
+        cr.set_line_width(1.0)
+        cr.set_dash([4.0, 5.0])
+        cr.move_to(0, 0)
+        cr.line_to(width, height)
+        cr.move_to(width, 0)
+        cr.line_to(0, height)
+        cr.stroke()
+
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.12)
+        cr.set_dash([5.0, 5.0])
+        cr.move_to(0, height / 2.0)
+        cr.line_to(width, height / 2.0)
+        cr.move_to(width / 2.0, 0)
+        cr.line_to(width / 2.0, height)
+        cr.stroke()
+        cr.set_dash([])
+
+        if not self.strokes:
+            return
+
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.92)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_width(4.2)
+
+        for st in self.strokes:
+            if not st:
+                continue
+            if len(st) == 1:
+                x, y = st[0]
+                cr.arc(x, y, 2.2, 0, 2 * math.pi)
+                cr.fill()
+                continue
+            cr.move_to(st[0][0], st[0][1])
+            for x, y in st[1:]:
+                cr.line_to(x, y)
+            cr.stroke()
+
+
+class HandwritingWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="手写输入")
+        self.set_default_size(540, 340)
+        self.set_size_request(440, 290)
+        self.set_resizable(True)
+
+        self._candidates: list[tuple[str, str]] = []
+        self._req_seq = 0
+        self._preview_timer = 0
+
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(Adw.HeaderBar())
+
+        # Classic desktop split layout: Left square Mi-zi-ge | Right 3x3 candidate grid
+        split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        split.set_margin_start(12)
+        split.set_margin_end(12)
+        split.set_margin_top(10)
+        split.set_margin_bottom(12)
+        split.set_vexpand(True)
+
+        # Left pane: square canvas + Undo-Stroke / Clear row
+        left_pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        left_pane.set_hexpand(True)
+        left_pane.set_vexpand(True)
+
+        self._canvas = HandwritingCanvas(
+            on_stroke_start=self._on_stroke_start,
+            on_stroke_end=self._on_stroke_end,
+        )
+        left_pane.append(self._canvas)
+
+        tool_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tool_row.set_homogeneous(True)
+        self._undo_btn = Gtk.Button(label="撤销一笔")
+        self._undo_btn.set_sensitive(False)
+        self._undo_btn.connect("clicked", lambda _b: self._on_undo_stroke())
+        self._clear_btn = Gtk.Button(label="重写")
+        self._clear_btn.set_sensitive(False)
+        self._clear_btn.connect("clicked", lambda _b: self._on_clear())
+        tool_row.append(self._undo_btn)
+        tool_row.append(self._clear_btn)
+        left_pane.append(tool_row)
+
+        # Right pane: clean 3x3 candidate grid (zero horizontal scroll, zero auto-wipe)
+        grid = Gtk.Grid()
+        grid.set_row_spacing(6)
+        grid.set_column_spacing(6)
+        grid.set_row_homogeneous(True)
+        grid.set_column_homogeneous(True)
+        grid.set_hexpand(True)
+        grid.set_vexpand(True)
+
+        self._grid_cells: list[tuple[Gtk.Button, Gtk.Label, Gtk.Label, Gtk.Label]] = []
+        for idx in range(9):
+            btn = Gtk.Button()
+            btn.add_css_class("flat")
+            btn.add_css_class("hw-grid-cell")
+            btn.set_sensitive(False)
+            btn.connect("clicked", lambda _b, i=idx: self._pick_candidate(i))
+
+            overlay = Gtk.Overlay()
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            vbox.set_halign(Gtk.Align.CENTER)
+            vbox.set_valign(Gtk.Align.CENTER)
+
+            ch_lbl = Gtk.Label(label="")
+            ch_lbl.add_css_class("hw-cell-char")
+            rdg_lbl = Gtk.Label(label="")
+            rdg_lbl.add_css_class("hw-cell-rdg")
+            rdg_lbl.set_max_width_chars(8)
+            rdg_lbl.set_ellipsize(3)
+            rdg_lbl.set_visible(False)
+            vbox.append(ch_lbl)
+            vbox.append(rdg_lbl)
+            overlay.set_child(vbox)
+
+            idx_lbl = Gtk.Label(label=str(idx + 1))
+            idx_lbl.add_css_class("hw-cell-idx")
+            idx_lbl.set_halign(Gtk.Align.START)
+            idx_lbl.set_valign(Gtk.Align.START)
+            idx_lbl.set_margin_start(5)
+            idx_lbl.set_margin_top(3)
+            idx_lbl.set_visible(False)
+            overlay.add_overlay(idx_lbl)
+
+            btn.set_child(overlay)
+            grid.attach(btn, idx % 3, idx // 3, 1, 1)
+            self._grid_cells.append((btn, ch_lbl, rdg_lbl, idx_lbl))
+
+        split.append(left_pane)
+        split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        split.append(grid)
+        toolbar_view.set_content(split)
+        self.set_content(toolbar_view)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+    def _cancel_timer(self):
+        if self._preview_timer:
+            GLib.Source.remove(self._preview_timer)
+            self._preview_timer = 0
+
+    def _sync_tools(self):
+        has_ink = bool(self._canvas.strokes)
+        self._undo_btn.set_sensitive(has_ink)
+        self._clear_btn.set_sensitive(has_ink)
+
+    def _on_stroke_start(self):
+        self._cancel_timer()
+        self._sync_tools()
+
+    def _on_stroke_end(self):
+        self._cancel_timer()
+        self._sync_tools()
+        self._req_seq += 1
+        seq = self._req_seq
+        self._preview_timer = GLib.timeout_add(
+            PREVIEW_DEBOUNCE_MS, self._fire_recognize, seq
+        )
+
+    def _fire_recognize(self, seq: int) -> bool:
+        self._preview_timer = 0
+        if seq != self._req_seq or not self._canvas.strokes:
+            return GLib.SOURCE_REMOVE
+        strokes_copy = [list(s) for s in self._canvas.strokes if s]
+
+        def _done(cands):
+            if seq != self._req_seq:
+                return
+            if not cands:
+                self._candidates = []
+            else:
+                self._candidates = [(t, r) for t, r, _sc in cands[:9]]
+            self._render_grid()
+
+        recognize_strokes_async(strokes_copy, 9, _done)
+        return GLib.SOURCE_REMOVE
+
+    def _render_grid(self):
+        for i, (btn, ch_lbl, rdg_lbl, idx_lbl) in enumerate(self._grid_cells):
+            if i < len(self._candidates):
+                t, r = self._candidates[i]
+                btn.set_sensitive(True)
+                if i == 0:
+                    btn.remove_css_class("flat")
+                    btn.add_css_class("suggested-action")
+                else:
+                    btn.remove_css_class("suggested-action")
+                    btn.add_css_class("flat")
+                ch_lbl.set_text(t)
+                if r:
+                    rdg_lbl.set_text(r)
+                    rdg_lbl.set_visible(True)
+                else:
+                    rdg_lbl.set_visible(False)
+                idx_lbl.set_visible(True)
+            else:
+                btn.remove_css_class("suggested-action")
+                btn.add_css_class("flat")
+                btn.set_sensitive(False)
+                ch_lbl.set_text("")
+                rdg_lbl.set_visible(False)
+                idx_lbl.set_visible(False)
+
+    def _pick_candidate(self, idx: int):
+        if idx >= len(self._candidates):
+            return
+        txt = self._candidates[idx][0]
+        queue_commit_async(txt)
+        self._on_clear()
+
+    def _on_undo_stroke(self):
+        self._cancel_timer()
+        self._req_seq += 1
+        if not self._canvas.pop_stroke():
+            return
+        self._sync_tools()
+        if self._canvas.strokes:
+            self._fire_recognize(self._req_seq)
+        else:
+            self._candidates = []
+            self._render_grid()
+
+    def _on_clear(self):
+        self._cancel_timer()
+        self._req_seq += 1
+        self._canvas.clear()
+        self._candidates = []
+        self._sync_tools()
+        self._render_grid()
+
+    def _on_key_pressed(self, _ctrl, keyval, _keycode, _state):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if keyval == Gdk.KEY_BackSpace:
+            self._on_undo_stroke()
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+            if self._candidates:
+                self._pick_candidate(0)
+                return True
+        if Gdk.KEY_1 <= keyval <= Gdk.KEY_9:
+            idx = keyval - Gdk.KEY_1
+            if idx < len(self._candidates):
+                self._pick_candidate(idx)
+                return True
+        return False
+
+
+class HandwritingApp(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id="im.hkrime.Handwriting",
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+        self._win: HandwritingWindow | None = None
+
+    def do_activate(self):
+        if self._win is None:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS.encode("utf-8"))
+            display = Gdk.Display.get_default()
+            if display:
+                Gtk.StyleContext.add_provider_for_display(
+                    display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+            self._win = HandwritingWindow(self)
+        self._win.present()
+
+
+def main() -> int:
+    app = HandwritingApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

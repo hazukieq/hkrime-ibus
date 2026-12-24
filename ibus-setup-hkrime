@@ -1,0 +1,2034 @@
+#!/usr/bin/python3
+"""Native GNOME (GTK4 + Libadwaita) preferences & onboarding dialog for hkrime-ibus."""
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
+
+
+EXT_UUID = "hkrime-theme@hazukieq"
+EXT_SCHEMA_ID = "org.gnome.shell.extensions.hkrime-theme"
+
+RELEASE_TAG = "v1.6.0"
+RELEASE_BASE_URL = f"https://github.com/hazukieq/hkrime-ibus/releases/download/{RELEASE_TAG}"
+
+BUILTIN_SCHEMA_BUNDLE_NAME = "hkrime-builtin-schemas.tar.xz"
+BUILTIN_SCHEMA_PATHS = [
+    Path("/usr/share/hkrime-ibus") / BUILTIN_SCHEMA_BUNDLE_NAME,
+    Path(__file__).resolve().parent / "dist" / BUILTIN_SCHEMA_BUNDLE_NAME,
+]
+
+# Public KenLM models only (zero personal data / no private neural weights)
+PUBLIC_MODELS = [
+    {
+        "filename": "hakka.klm",
+        "title": "高峰客语",
+        "size": "1.2 MB",
+        "url": f"{RELEASE_BASE_URL}/hakka.klm",
+        "sha256": "d68d88f5ef47d7b680efdb3dc445bd359e6479aa9610433a45a42cf5e5d2dc5a",
+    },
+    {
+        "filename": "zh-hans.klm",
+        "title": "通用中文",
+        "size": "14 MB",
+        "url": f"{RELEASE_BASE_URL}/zh-hans.klm",
+        "sha256": "d5705a8f8efa41733f75ec4a61ee76331ca634150ff01ff5c3c5892a2b84ffbf",
+    },
+]
+
+
+def user_rime_dir() -> Path:
+    cfg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(cfg) if cfg else Path.home() / ".config"
+    return base / "ibus" / "hkrime"
+
+
+def config_toml_path() -> Path:
+    return user_rime_dir() / "config.toml"
+
+
+def state_toml_path() -> Path:
+    return user_rime_dir() / "state.toml"
+
+
+def find_builtin_schema_bundle() -> Path | None:
+    for p in BUILTIN_SCHEMA_PATHS:
+        if p.is_file():
+            return p
+    return None
+
+
+_BARE_TOML_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(key: str) -> str:
+    if _BARE_TOML_KEY.match(key):
+        return key
+    return _toml_str(key)
+
+
+def _toml_str(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{escaped}"'
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return _toml_str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    return _toml_str(str(value))
+
+
+def dump_toml(doc: dict) -> str:
+    """Serialize a nested dict into clean TOML without external dependencies."""
+    lines: list[str] = []
+
+    def emit_table(node: dict, prefix: list[str]) -> None:
+        scalars: list[tuple[str, object]] = []
+        subtables: list[tuple[str, dict]] = []
+        for k, v in node.items():
+            if v is None:
+                continue
+            if isinstance(v, dict):
+                subtables.append((str(k), v))
+            else:
+                scalars.append((str(k), v))
+        if prefix and scalars:
+            if lines:
+                lines.append("")
+            header = ".".join(_toml_key(p) for p in prefix)
+            lines.append(f"[{header}]")
+        for k, v in scalars:
+            lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
+        for k, sub in subtables:
+            emit_table(sub, prefix + [k])
+
+    emit_table(doc, [])
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def read_toml_file(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path.name} 不是有效的 TOML 配置文件")
+    return doc
+
+
+def write_toml_file(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".toml.tmp")
+    tmp.write_text(dump_toml(doc), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_page_size(default: int = 5) -> int:
+    try:
+        doc = read_toml_file(config_toml_path())
+        menu = doc.get("menu")
+        if isinstance(menu, dict) and "page_size" in menu:
+            return max(3, min(9, int(menu["page_size"])))
+    except Exception:
+        pass
+    return default
+
+
+def schema_entries() -> list[dict]:
+    doc = read_toml_file(config_toml_path())
+    menu = doc.get("menu") if isinstance(doc.get("menu"), dict) else {}
+    entries = menu.get("schemas")
+    if entries is None:
+        # Default to all desktop-usable installed TOML schemas (native preferred)
+        native: list[str] = []
+        usable: list[str] = []
+        for path in discover_schema_paths(user_rime_dir() / "schemas"):
+            _, _, sid, kind, level, _ = schema_info(path)
+            if not kind or level == "unsupported":
+                continue
+            usable.append(sid)
+            if level == "native":
+                native.append(sid)
+        return [{"schema": sid} for sid in (native or usable)]
+    if not isinstance(entries, list) or not all(isinstance(sid, str) and sid for sid in entries):
+        raise ValueError("无法读取 [menu].schemas，请检查 config.toml")
+    return [{"schema": sid} for sid in entries]
+
+
+def save_defaults(page_size: int | None, changes: dict[str, bool]) -> None:
+    path = config_toml_path()
+    doc = read_toml_file(path)
+    menu = doc.get("menu")
+    if not isinstance(menu, dict):
+        menu = {}
+        doc["menu"] = menu
+    if changes:
+        entries = [entry["schema"] for entry in schema_entries() if changes.get(entry["schema"], True)]
+        existing = set(entries)
+        entries.extend(key for key, enabled in changes.items() if enabled and key not in existing)
+        if not entries:
+            raise ValueError("至少保留一个输入方案")
+        menu["schemas"] = entries
+    if page_size is not None:
+        menu["page_size"] = max(3, min(9, int(page_size)))
+    write_toml_file(path, doc)
+
+
+def load_patch() -> dict:
+    path = config_toml_path()
+    if not path.is_file():
+        return {}
+    try:
+        doc = read_toml_file(path)
+    except Exception as exc:
+        print(f"ibus-setup-hkrime: failed reading {path}: {exc}", file=sys.stderr)
+        return {}
+    flat: dict = {}
+    style = doc.get("style")
+    if isinstance(style, dict):
+        for k, v in style.items():
+            if not isinstance(v, dict):
+                flat[f"style/{k}"] = v
+    hk = doc.get("hkrime")
+    if isinstance(hk, dict):
+        for k, v in hk.items():
+            if not isinstance(v, dict):
+                flat[f"hkrime/{k}"] = v
+    schemas = doc.get("schemas")
+    if isinstance(schemas, dict):
+        for sid, sec in schemas.items():
+            if not isinstance(sec, dict):
+                continue
+            for k in ("grammar", "neural_mandarin"):
+                if k in sec:
+                    flat[f"hkrime/schemas/{sid}/{k}"] = sec[k]
+    return flat
+
+
+def save_patch(patch: dict) -> None:
+    path = config_toml_path()
+    doc = read_toml_file(path)
+    style = doc.get("style") if isinstance(doc.get("style"), dict) else {}
+    hk = doc.get("hkrime") if isinstance(doc.get("hkrime"), dict) else {}
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+
+    # Clear color_scheme if user reverted to system theme
+    if "style/color_scheme" not in patch:
+        style.pop("color_scheme", None)
+
+    for key, value in sorted(patch.items()):
+        if key.startswith("style/"):
+            style[key[len("style/"):]] = value
+        elif key.startswith("hkrime/schemas/"):
+            parts = key.split("/", 3)
+            if len(parts) == 4:
+                _, _, sid, opt = parts
+                sec = schemas.get(sid) if isinstance(schemas.get(sid), dict) else {}
+                sec[opt] = value
+                schemas[sid] = sec
+        elif key.startswith("hkrime/"):
+            hk[key[len("hkrime/"):]] = value
+
+    if style:
+        doc["style"] = style
+    else:
+        doc.pop("style", None)
+    if hk:
+        doc["hkrime"] = hk
+    if schemas:
+        doc["schemas"] = schemas
+    write_toml_file(path, doc)
+
+
+def read_bool(patch: dict, key: str, default: bool) -> bool:
+    if key in patch:
+        return bool(patch[key])
+    parts = key.split("/")
+    cur = patch
+    for p in parts:
+        if isinstance(cur, dict) and p in cur:
+            cur = cur[p]
+        else:
+            return default
+    return bool(cur)
+
+
+def read_str(patch: dict, key: str, default: str) -> str:
+    if key in patch and patch[key] is not None:
+        return str(patch[key])
+    parts = key.split("/")
+    cur = patch
+    for p in parts:
+        if isinstance(cur, dict) and p in cur:
+            cur = cur[p]
+        else:
+            return default
+    return str(cur) if cur is not None else default
+
+
+def open_theme_settings() -> Gio.Settings | None:
+    candidates = [
+        Path.home() / ".local" / "share" / "gnome-shell" / "extensions" / EXT_UUID / "schemas",
+        Path("/usr/share/gnome-shell/extensions") / EXT_UUID / "schemas",
+    ]
+    schema_dir = next((d for d in candidates if (d / "gschemas.compiled").is_file()), None)
+    if schema_dir is None:
+        return None
+    try:
+        src = Gio.SettingsSchemaSource.new_from_directory(
+            str(schema_dir),
+            Gio.SettingsSchemaSource.get_default(),
+            False,
+        )
+        schema = src.lookup(EXT_SCHEMA_ID, True)
+        if schema is None:
+            return None
+        return Gio.Settings.new_full(schema, None, None)
+    except Exception as exc:
+        print(f"ibus-setup-hkrime: failed opening theme schema: {exc}", file=sys.stderr)
+        return None
+
+
+def disable_ibus_tweaker_ms_theme() -> None:
+    """Turn off ibus-tweaker's built-in MS theme so hkrime-theme CSS is not overridden."""
+    try:
+        subprocess.run(
+            ["dconf", "write", "/org/gnome/shell/extensions/ibus-tweaker/enable-ms-theme", "false"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def disable_ibus_tweaker_orientation_lock() -> None:
+    """Release ibus-tweaker's setOrientation lock so style/horizontal takes effect."""
+    try:
+        subprocess.run(
+            ["dconf", "write", "/org/gnome/shell/extensions/ibus-tweaker/enable-orientation", "false"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def extract_schema_bundle(tar_path: Path, target_dir: Path) -> None:
+    """Safely extract built-in hakka & rime_ice schemas without clobbering user data."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    preserve_if_exists = {
+        "dicts/custom_phrase.tsv",
+        "config.toml",
+        "state.toml",
+    }
+    resolved_target = target_dir.resolve()
+    with tarfile.open(tar_path, "r:xz") as tf:
+        for member in tf.getmembers():
+            rel = member.name.lstrip("./")
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                continue
+            dest = (target_dir / rel).resolve()
+            if resolved_target != dest and resolved_target not in dest.parents:
+                continue
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                continue
+            if rel in preserve_if_exists and dest.exists():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src_f = tf.extractfile(member)
+            if src_f is None:
+                continue
+            tmp = dest.with_suffix(dest.suffix + ".tmp")
+            with src_f, tmp.open("wb") as out_f:
+                shutil.copyfileobj(src_f, out_f)
+            tmp.replace(dest)
+
+
+def download_file_verified(
+    url: str,
+    dest: Path,
+    expected_sha256: str | None,
+    progress_cb,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "hkrime-ibus-setup/1.6"})
+    hasher = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            with tmp.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    hasher.update(chunk)
+                    done += len(chunk)
+                    progress_cb(done, total)
+        if expected_sha256:
+            got = hasher.hexdigest()
+            if got.lower() != expected_sha256.lower():
+                raise ValueError(f"SHA-256 校验失败（期望 {expected_sha256[:12]}…，实际 {got[:12]}…）")
+        tmp.replace(dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def get_gnome_extension_state() -> str:
+    try:
+        out = subprocess.check_output(
+            ["gnome-extensions", "info", EXT_UUID],
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            if line.strip() in ("State: ACTIVE", "State: ENABLED"):
+                return "active"
+        return "installed"
+    except Exception:
+        return "missing"
+
+
+PREEDIT_STYLES = [("composition", "输入编码"), ("preview", "首选词")]
+CURSOR_TYPES = [("insert", "插入位置"), ("select", "选区开头")]
+COLOR_MODES = [("auto", "自动"), ("light", "浅色"), ("dark", "深色")]
+
+# Theme ID, display name, background and selection color.
+HKRIME_THEMES = [
+    ("default",      "苹果浅色",   "#f2f3f7", "#007aff"),
+    ("dark",         "苹果深色",   "#232328", "#0a84ff"),
+    ("classic",      "暖纸护眼",   "#f3efe6", "#2e7d64"),
+    ("sakura",       "樱花浅粉",   "#fdf5f7", "#d85c84"),
+    ("matcha",       "抹茶青绿",   "#f2f7f2", "#3d8b55"),
+    ("classic_blue", "经典白蓝",   "#f7f9fc", "#1a73e8"),
+    ("github",       "GitHub",     "#ffffff", "#1f883d"),
+    ("md3",          "MD3 主题色", "#f4f6fb", "#3b608f"),
+    ("system",       "跟随系统",   "#e5e5e5", "#3584e4"),
+]
+
+
+DARK_PALETTES = {
+    "classic": ("#222a28", "#6ec4a9"),
+    "sakura": ("#2c2124", "#d36186"),
+    "matcha": ("#232a25", "#74be8b"),
+    "classic_blue": ("#20252c", "#4c8fe6"),
+    "github": ("#202c24", "#5ed480"),
+    "md3": ("#22262a", "#7294c0"),
+}
+
+
+def segmented(options, current, on_change) -> Gtk.Box:
+    picker = Gtk.Box(spacing=2, valign=Gtk.Align.CENTER, halign=Gtk.Align.START)
+    picker.add_css_class("script-picker")
+    first = None
+
+    def toggled(button, value):
+        if button.get_active():
+            on_change(value)
+
+    for value, text in options:
+        button = Gtk.ToggleButton(label=text, group=first)
+        if first is None:
+            first = button
+        button.add_css_class("flat")
+        button.set_active(value == current)
+        button.connect("toggled", toggled, value)
+        picker.append(button)
+    return picker
+
+
+def sample_menu(words: str, horizontal=True, numbered=True) -> Gtk.Box:
+    menu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if horizontal
+                   else Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+    menu.add_css_class("sample-menu")
+    for i, word in enumerate(words):
+        text = f"{(i + 1) % 10}  {word}" if numbered else word
+        label = Gtk.Label(label=text)
+        if i == 0:
+            label.add_css_class("chosen")
+        menu.append(label)
+    return menu
+
+
+SKY = b"""
+    <svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 360 150">
+      <g fill="white" opacity=".57">
+        <path d="M192 111q-5 -18 15 -19a26 26 0 0 1 51 3q18 -1 16 16Z"/>
+        <path opacity=".65" d="M294 55q-1 -10 10 -11a17 17 0 0 1 34 2q9 0 10 9Z"/>
+      </g>
+      <path d="M74 60c27 40 109 18 84 -4s-38 40 52 9" stroke="#519be5" stroke-width="2.5"
+          fill="none" stroke-linecap="round" stroke-dasharray="5 7"/>
+      <path fill="#3476c9" d="M221 54l74 -33 -65 60z"/>
+      <path fill="#e2efff" d="M195 46l100 -25 -74 38z"/>
+      <path fill="#fff" d="M232 62l63 -41 -30 64z"/>
+      <path fill="#8bd2ff" d="M230 81l2 -19 10 7z"/>
+    </svg>"""
+
+
+def palette_art() -> bytes:
+    cards = []
+    for angle, color in zip((-55, -29, -3, 23, 49), ("#fe9580", "#ffbc46", "#43c9a0", "#608ffb", "#a578ea")):
+        cards.append(f"""
+          <g transform="rotate({angle} 245 118)">
+            <rect x="218" y="15" width="54" height="124" rx="10" fill="#514473" opacity=".13"/>
+            <rect x="218" y="12" width="54" height="124" rx="10" fill="#fff"/>
+            <rect x="222" y="16" width="46" height="42" rx="7" fill="{color}"/>
+            <rect x="222" y="62" width="46" height="25" rx="4" fill="{color}" opacity=".62"/>
+            <rect x="222" y="91" width="46" height="15" rx="3" fill="{color}" opacity=".29"/>
+          </g>""")
+    return ("""<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 360 150">
+        <circle cx="244" cy="108" r="130" fill="#da8cff" opacity=".12"/>
+        <circle cx="244" cy="108" r="100" fill="#f39aba" opacity=".15"/>""" +
+        "".join(cards) + '<circle cx="245" cy="118" r="6" fill="#9888b7"/></svg>').encode()
+
+
+LANDSCAPE = b"""
+    <svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 360 150">
+      <defs>
+        <linearGradient id="sky" x2="0" y2="1">
+          <stop stop-color="#77baff"/><stop offset="1" stop-color="#ffe1bd"/>
+        </linearGradient>
+        <linearGradient id="mist">
+          <stop stop-color="white" stop-opacity="0"/><stop offset=".53" stop-color="white"/>
+        </linearGradient>
+        <mask id="fade"><rect width="360" height="150" fill="url(#mist)"/></mask>
+      </defs>
+      <g mask="url(#fade)">
+        <rect width="360" height="150" fill="url(#sky)"/>
+        <circle cx="261" cy="58" r="29" fill="#fff3c8"/>
+        <path fill="#98b8dc" d="M0 130L143 66L178 80L212 51L241 76L267 89L324 45L360 55V150H0Z"/>
+        <path fill="#6695c7" d="M0 150L130 89L149 95L187 72L252 109L288 88L337 66L360 74V150Z"/>
+        <path fill="#477db6" d="M0 150L134 110L174 93L211 110L249 115L320 81L360 63V150Z"/>
+        <path fill="#b6d9ef" d="M0 115H360V150H0Z"/>
+        <path fill="#f6f9ee" opacity=".85" d="M211 117h60l-45 2h-23zM250 123h37l-42 2zM151 129h84l-42 2z"/>
+        <path fill="#265e96" d="M360 81L322 94L284 119L245 133L224 150H360Z"/>
+        <path fill="#18436e" d="M360 100L338 110L309 116L269 150H360Z"/>
+        <path fill="none" stroke="#335e8f" stroke-width="1.6" stroke-linecap="round"
+          d="M164 40q6 -2 11 3q2 -6 8 -7M189 28q4 -1 7 2q2 -4 6 -5M212 38q3 -1 6 2q1 -3 5 -4"/>
+      </g>
+    </svg>"""
+
+KEYCAPS = """
+    <svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 360 150">
+      <defs>
+        <linearGradient id="blue" x2=".4" y2="1">
+          <stop stop-color="#78c5ff"/><stop offset="1" stop-color="#2777ef"/>
+        </linearGradient>
+        <linearGradient id="white" x2=".4" y2="1">
+          <stop stop-color="white"/><stop offset="1" stop-color="#eefaff"/>
+        </linearGradient>
+      </defs>
+      <circle cx="284" cy="50" r="105" fill="#5ac9bf" opacity=".12"/>
+      <circle cx="278" cy="54" r="84" fill="none" stroke="#53b9cb" opacity=".22"/>
+      <g font-size="41" font-family="sans-serif" font-weight="bold" text-anchor="middle">
+        <g transform="translate(237 19) rotate(12 39 39)">
+          <rect y="10" width="78" height="78" rx="18" fill="#1756b4"/>
+          <rect y="6" width="78" height="78" rx="18" fill="#256bd1"/>
+          <rect width="78" height="78" rx="18" fill="url(#blue)" stroke="#91d1ff"/>
+          <text x="39" y="54" fill="white">拼</text>
+        </g>
+        <g transform="translate(164 43) rotate(-12 39 39)">
+          <rect y="10" width="78" height="78" rx="18" fill="#79a8c7"/>
+          <rect y="6" width="78" height="78" rx="18" fill="#b7d6ea"/>
+          <rect width="78" height="78" rx="18" fill="url(#white)" stroke="white"/>
+          <text x="39" y="54" fill="#246bc6">客</text>
+        </g>
+      </g>
+      <path fill="#f6ad32" d="M152 24q2 12 13 13q-11 2 -13 14q-1 -12 -13 -14q12 -1 13 -13"/>
+      <path fill="#20ac92" d="M309 109q1 8 10 10q-9 1 -10 10q-1 -9 -10 -10q9 -2 10 -10"/>
+      <circle cx="215" cy="23" r="4" fill="#41bfa9"/>
+      <circle cx="137" cy="111" r="5" fill="#6faafe"/>
+    </svg>""".encode()
+
+
+def illustration(svg: bytes) -> Gtk.Picture:
+    loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+    loader.write(svg)
+    loader.close()
+    picture = Gtk.Picture.new_for_pixbuf(loader.get_pixbuf())
+    picture.set_halign(Gtk.Align.END)
+    picture.set_size_request(302, 126)
+    return picture
+
+
+def resource_ready(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+RESOURCE_BADGES = {
+    "double_pinyin_flypy": ("鹤", "azure"),
+    "hakka": ("客", "mint"),
+    "ipa_yunlong": ("音", "purple"),
+    "radical_pinyin": ("拆", "coral"),
+    "rime_ice": ("拼", "azure"),
+    "stroke": ("画", "amber"),
+    "wubi86": ("五", "mint"),
+    "hakka.klm": ("客", "mint"),
+    "hkrime_bilingual_lm.bin": ("双", "purple"),
+    "zh-hans.klm": ("中", "coral"),
+}
+
+
+DESKTOP_LAYOUTS = {"qwerty", "physic", "physical", "wubi", "bopomofo", "english"}
+LAYOUT_LABELS = {
+    "12key": "12 键",
+    "9key": "9 键",
+    "qwerty": "26 键",
+    "wubi": "五笔",
+    "stroke": "笔画",
+    "bopomofo": "注音",
+    "english": "英文",
+    "number": "数字",
+    "physic": "物理键盘",
+    "physical": "物理键盘",
+}
+
+
+def read_schema_doc(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path.name} 不是有效的 TOML 方案")
+    return doc
+
+
+def discover_schema_paths(schemas_dir: Path) -> list[Path]:
+    if not schemas_dir.is_dir():
+        return []
+    return [path for path in sorted(schemas_dir.glob("*.toml")) if resource_ready(path)]
+
+
+def find_schema_path(schemas_dir: Path, key: str) -> Path:
+    return schemas_dir / f"{key}.toml"
+
+
+def _extract_layouts(doc: dict) -> list[str]:
+    schema = doc.get("schema") if isinstance(doc.get("schema"), dict) else {}
+    raw = schema.get("layouts")
+    if isinstance(raw, list) and raw:
+        return [str(x).strip().lower() for x in raw if str(x).strip()]
+    kb = doc.get("keyboard") if isinstance(doc.get("keyboard"), dict) else {}
+    compat = kb.get("compatible_types")
+    if isinstance(compat, list) and compat:
+        return [str(x).strip().lower() for x in compat if str(x).strip()]
+    kb_type = kb.get("type")
+    if kb_type:
+        return [str(kb_type).strip().lower()]
+    return []
+
+
+def _is_printable_ascii_alphabet(alpha: str) -> bool:
+    return len(alpha) >= 2 and all(0x21 <= ord(ch) <= 0x7E for ch in alpha)
+
+
+def evaluate_desktop_support(doc: dict) -> tuple[str, str, list[str]]:
+    """Mirror hkrime-core SchemaConfig::EvaluateDesktopSupport() for desktop IBus."""
+    schema = doc.get("schema") if isinstance(doc.get("schema"), dict) else {}
+    paradigm = str(schema.get("paradigm") or "").strip().lower()
+    if not paradigm:
+        if isinstance(doc.get("double_pinyin"), dict):
+            paradigm = "double_pinyin"
+        elif isinstance(doc.get("table"), dict):
+            paradigm = "table"
+        else:
+            paradigm = "phonology"
+
+    layouts = _extract_layouts(doc)
+    layout_desc = " / ".join(LAYOUT_LABELS.get(t, t) for t in layouts) if layouts else ""
+
+    if layouts:
+        if any(t in DESKTOP_LAYOUTS for t in layouts):
+            return "native", "", layouts
+        if "number" in layouts:
+            return "unsupported", f"仅支持触屏 {layout_desc} · 桌面端不可用", layouts
+        if paradigm == "table":
+            table = doc.get("table") if isinstance(doc.get("table"), dict) else {}
+            alpha = str(table.get("alphabet") or "")
+            if _is_printable_ascii_alphabet(alpha):
+                keys = "/".join(alpha) if len(alpha) <= 8 else f"{len(alpha)} 键"
+                return "degraded", f"非 26 键（{layout_desc}）· 物理键映射勉强可用（{keys}）", layouts
+            return "unsupported", f"非 26 键（{layout_desc}）· 无法映射物理键盘", layouts
+        return "unsupported", f"仅支持触屏 {layout_desc} · 桌面端不可用", layouts
+
+    if paradigm == "double_pinyin":
+        return "native", "", layouts
+    if paradigm == "table":
+        table = doc.get("table") if isinstance(doc.get("table"), dict) else {}
+        alpha = str(table.get("alphabet") or "")
+        if not _is_printable_ascii_alphabet(alpha):
+            return "unsupported", "码表键位无法在物理键盘输入 · 桌面端不可用", layouts
+        lower_letters = {ch for ch in alpha if "a" <= ch <= "z"}
+        if len(lower_letters) >= 10:
+            return "native", "", layouts
+        keys = "/".join(alpha) if len(alpha) <= 8 else f"{len(alpha)} 键"
+        return "degraded", f"非 26 键码表 · 物理键映射勉强可用（{keys}）", layouts
+    return "native", "", layouts
+
+
+def schema_info(path: Path) -> tuple[str, str, str, str, str, str]:
+    fallback = path.stem
+    try:
+        doc = read_schema_doc(path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        doc = {}
+    schema = doc.get("schema")
+    sid = schema.get("id") or schema.get("schema_id") if isinstance(schema, dict) else None
+    if not isinstance(schema, dict) or not sid:
+        return fallback, "", fallback, "", "unsupported", "方案格式无效"
+    identifier = str(sid)
+    name = str(schema.get("name") or identifier)
+    version = str(schema.get("version") or "")
+    paradigm = str(schema.get("paradigm") or "").strip().lower()
+    kind = "码表" if (paradigm == "table" or isinstance(doc.get("table"), dict)) else "其他"
+    lexicon = doc.get("lexicon")
+    if isinstance(lexicon, dict) and lexicon.get("sentence", True):
+        if paradigm == "phonology" or isinstance(doc.get("phonology"), dict):
+            kind = "音码"
+        elif paradigm == "double_pinyin" or isinstance(doc.get("double_pinyin"), dict):
+            kind = "双拼"
+    if identifier != fallback or "/" in identifier:
+        kind = ""
+    level, note, _ = evaluate_desktop_support(doc)
+    return name, version, identifier, kind, level, note
+
+
+TABLE_DEFAULTS = {
+    "auto_select": False,
+    "enable_completion": True,
+    "max_code_length": 0,
+}
+
+
+def table_settings(key, source):
+    doc = read_toml_file(config_toml_path())
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+    override = schemas.get(key) if isinstance(schemas.get(key), dict) else {}
+    table_sec = source.get("table") if isinstance(source.get("table"), dict) else {}
+    result = {}
+    for name, default in TABLE_DEFAULTS.items():
+        if name == "enable_completion":
+            raw = override.get("completion", override.get("enable_completion"))
+            if raw is None:
+                raw = table_sec.get("completion", table_sec.get("enable_completion", default))
+        else:
+            raw = override.get(name)
+            if raw is None:
+                raw = table_sec.get(name, default)
+        if name == "max_code_length":
+            result[name] = max(0, int(raw))
+        else:
+            result[name] = bool(raw) if isinstance(raw, bool) else str(raw).lower() == "true"
+    return result
+
+
+def save_table_settings(key, changes):
+    path = config_toml_path()
+    doc = read_toml_file(path)
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+    sec = schemas.get(key) if isinstance(schemas.get(key), dict) else {}
+    for name, value in changes.items():
+        toml_field = "completion" if name == "enable_completion" else name
+        sec[toml_field] = value
+    schemas[key] = sec
+    doc["schemas"] = schemas
+    write_toml_file(path, doc)
+
+
+def schema_request(identifier=None):
+    address = os.environ.get("IBUS_ADDRESS") or subprocess.check_output(
+        ["ibus", "address"], text=True, timeout=2, stderr=subprocess.DEVNULL).strip()
+    bus = Gio.DBusConnection.new_for_address_sync(
+        address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT |
+        Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+    try:
+        result = bus.call_sync(
+            "im.hkrime.Hkrime", "/im/hkrime/Hkrime/Schemas", "im.hkrime.Hkrime.Schemas",
+            "Select" if identifier else "Current",
+            GLib.Variant("(s)", (identifier,)) if identifier else None,
+            GLib.VariantType.new("(sbb)"), Gio.DBusCallFlags.NO_AUTO_START, 4000, None)
+        return result.unpack()
+    finally:
+        bus.close_sync(None)
+
+
+def model_info(path: Path) -> tuple[str, str, str]:
+    titles = {model["filename"]: model["title"] + "语法模型" for model in PUBLIC_MODELS}
+    titles["hkrime_bilingual_lm.bin"] = "双语神经模型"
+    size = GLib.format_size_full(path.stat().st_size, GLib.FormatSizeFlags.IEC_UNITS)
+    return titles.get(path.name, path.name), size, path.name
+
+
+def badge(text: str, color: str) -> Gtk.Widget:
+    tile = Gtk.Label(label=text, valign=Gtk.Align.CENTER)
+    tile.add_css_class("symbol-tile")
+    tile.add_css_class(color)
+    return tile
+
+
+def banner(svg: bytes, *, fit=Gtk.ContentFit.COVER) -> tuple[Gtk.Overlay, Gtk.Box]:
+    panel = Gtk.Overlay(overflow=Gtk.Overflow.HIDDEN)
+    panel.add_css_class("scenery")
+    try:
+        art = illustration(svg)
+        art.set_content_fit(fit)
+        panel.add_overlay(art)
+    except GLib.Error as exc:
+        print(f"ibus-setup-hkrime: SVG unavailable: {exc}", file=sys.stderr)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9,
+                   halign=Gtk.Align.START, valign=Gtk.Align.CENTER, margin_start=22)
+    panel.set_child(Gtk.Box(height_request=126))
+    panel.add_overlay(body)
+    panel.set_measure_overlay(body, True)
+    return panel, body
+
+
+PREFERENCES_CSS = b"""
+@define-color accent_bg_color #0675ec;
+.hk-settings .rail { background: alpha(@window_fg_color, .048); }
+.hk-settings .navigation-sidebar { background: transparent; padding: 10px; }
+.hk-settings .navigation-sidebar row { padding: 6px 9px; border-radius: 7px; }
+.hk-settings .navigation-sidebar row:selected { background: #0675ec; color: white; }
+.hk-settings .tile { border-radius: 6px; min-width: 24px; min-height: 24px; color: white; }
+.hk-settings .tile.schemes { background: #f68a2d; }
+.hk-settings .tile.input { background: #728094; }
+.hk-settings .tile.popup { background: #1385f7; }
+.hk-settings .tile.colors { background: #a356de; }
+.hk-settings .tile.resources { background: #22ad76; }
+.hk-settings .boxed-list { border-radius: 12px; }
+.hk-settings .sample-menu {
+    padding: 5px; border-radius: 11px;
+    box-shadow: 0 3px 8px alpha(black,.13), 0 0 0 1px alpha(black,.07);
+}
+.hk-settings .sample-menu label { padding: 4px 7px; border-radius: 6px; }
+.hk-settings .live-demo { padding: 5px 14px; }
+.hk-settings .live-demo .sample-menu label { padding: 2px 6px; }
+.hk-settings .live-demo .sample-menu.vertical label { padding: 0 14px; }
+.hk-settings .caret { background: #2684fa; min-width: 2px; min-height: 20px; }
+.hk-settings .inline-text { border-bottom: 2px solid currentColor; }
+.hk-settings .scenery.sky {
+    background: linear-gradient(105deg, alpha(#559ff7,.14) 34%, alpha(#69b2ff,.75));
+}
+.hk-settings .scenery.palette {
+    background: linear-gradient(110deg, alpha(#a28dff,.18), alpha(#ff92b1,.22));
+}
+.hk-settings .theme-card {
+    padding: 0; border-radius: 13px; border: 2px solid transparent;
+    background: @card_bg_color; color: @window_fg_color;
+    box-shadow: 0 1px 3px alpha(black,.1), 0 0 0 1px alpha(@window_fg_color,.06);
+}
+.hk-settings .theme-card:hover { border-color: alpha(#1681fa,.45); }
+.hk-settings .theme-card:checked { border-color: #1681fa; background: alpha(#1681fa,.08); }
+.hk-settings .theme-card .sample-menu { padding: 3px; border-radius: 8px; }
+.hk-settings .theme-card .sample-menu label { padding: 3px 8px; font-weight: normal; }
+.hk-settings .theme-card image { color: currentColor; opacity: 0; }
+.hk-settings .theme-card:checked image { opacity: 1; }
+.hk-settings .scenery { border-radius: 17px; background: alpha(#549ff7,.14); }
+.hk-settings .scenery.welcome {
+    background: linear-gradient(110deg, alpha(#2ccda5,.15), alpha(#509dff,.16));
+}
+.hk-settings .scenery picture { opacity: .91; }
+.hk-settings .verse { font-size: 23px; font-weight: 700; letter-spacing: 2px; }
+.hk-settings .script-picker { padding: 3px; background: alpha(@window_fg_color,.08); border-radius: 9px; }
+.hk-settings .script-picker button { padding: 1px 16px; min-height: 27px; border-radius: 7px; }
+.hk-settings .script-picker button:checked { background: @card_bg_color; color: @window_fg_color;
+    box-shadow: 0 1px 3px alpha(black,.16); }
+.hk-settings .symbol-tile { min-width: 32px; min-height: 32px; border-radius: 9px;
+    color: white; font-size: 16px; font-weight: bold; }
+.hk-settings .azure { background: linear-gradient(#55b3ff,#1876e6); }
+.hk-settings .purple { background: linear-gradient(#b48bfa,#8058dd); }
+.hk-settings .mint { background: linear-gradient(#41cfa4,#129577); }
+.hk-settings .coral { background: linear-gradient(#ff967d,#f05666); }
+.hk-settings .amber { background: linear-gradient(#ffc451,#f78c0c); }
+.hk-settings .example { color: alpha(@window_fg_color,.65); margin-right: 10px; }
+.hk-settings .example.emoji { font-size: 18px; }
+.hk-settings .resource-list { padding: 6px; background: @popover_bg_color; border-radius: 8px; }
+.hk-settings .resource-list .resource-header { padding: 2px 6px 8px; }
+.hk-settings .resource-list .symbol-tile {
+    min-width: 25px; min-height: 25px; font-size: 13px; border-radius: 7px;
+}
+.hk-settings .resource-list .resource-item { padding: 6px; border-radius: 8px; }
+.hk-settings .resource-list .resource-item:hover { background: alpha(@window_fg_color,.055); }
+.hk-settings .resource-list .meta { color: alpha(@window_fg_color,.6); font-size: .87em; }
+.hk-settings .inventory { padding: 6px 10px; border-radius: 12px; }
+.hk-settings .inventory button { padding: 7px; }
+.hk-settings .inventory .count { font-size: 20px; font-weight: bold; }
+.hk-settings .setup-meter trough { background: alpha(@window_fg_color,.11); }
+.hk-settings .setup-meter progress, .hk-settings .setup-meter trough {
+    min-height: 6px; border-radius: 5px;
+}
+.hk-settings .setup-meter.success progress { background: #16aa80; }
+.hk-settings .footer { padding: 12px 20px; }
+.hk-settings button.group-action {
+    color: @accent_color;
+    background: transparent;
+    border-radius: 9999px;
+    padding: 4px 12px;
+    font-weight: 600;
+}
+.hk-settings button.group-action:hover { background: alpha(@accent_color, .12); }
+.hk-settings button.group-action:active { background: alpha(@accent_color, .20); }
+"""
+
+
+class RimePreferencesWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app)
+        self.set_title("hkrime 输入法首选项")
+        self.set_default_size(860, 690)
+        self.add_css_class("hk-settings")
+        self._overlay = Adw.ToastOverlay()
+        self.set_content(self._overlay)
+        self._stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                                transition_duration=130, vexpand=True)
+        self._sample_css = Gtk.CssProvider()
+        display = self.get_display()
+        Gtk.StyleContext.add_provider_for_display(
+            display, self._sample_css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self._patch = load_patch()
+        self._page_size = load_page_size(5)
+        self._page_size_dirty = False
+        self._busy = False
+        self._theme_settings = open_theme_settings()
+
+        self._model_widgets: dict[str, tuple[Adw.ActionRow, Gtk.Button]] = {}
+        self._schema_changes = {}
+        self._table_changes = {}
+        self._detail_key = None
+        self._schema_retry = 0
+        self._schema_pending = False
+        self._active_schema = ""
+        self._schema_page = self._build_schema_page()
+        self._general_page = self._build_general_page()
+        self._onboarding_page = self._build_onboarding_page()
+        self._candidate_page = self._build_candidate_page()
+        self._theme_page = self._build_theme_page()
+        self._build_layout()
+        self._refresh_preview()
+        self._refresh_palette()
+        manager = Adw.StyleManager.get_default()
+        handler = manager.connect("notify::dark", lambda *_: self._refresh_palette())
+
+        def cleanup(_window):
+            manager.disconnect(handler)
+            Gtk.StyleContext.remove_provider_for_display(display, self._sample_css)
+
+        self.connect("destroy", cleanup)
+
+    def add_toast(self, toast: Adw.Toast) -> None:
+        self._overlay.add_toast(toast)
+
+    def _build_layout(self) -> None:
+        root = Gtk.Box()
+        self._overlay.set_child(root)
+        rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, width_request=194)
+        rail.add_css_class("rail")
+        root.append(rail)
+        root.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
+        header.set_decoration_layout("close,minimize,maximize:")
+        header.set_show_start_title_buttons(True)
+        header.set_title_widget(Gtk.Box())
+        header.add_css_class("flat")
+        rail.append(header)
+
+        brand = Gtk.Box(spacing=10, margin_start=18, margin_top=6, margin_bottom=12)
+        brand.append(Gtk.Image(icon_name="hkrime", pixel_size=38))
+        name = Gtk.Label(label="hkrime")
+        name.add_css_class("title-2")
+        brand.append(name)
+        rail.append(brand)
+        nav = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self._nav = nav
+        nav.add_css_class("navigation-sidebar")
+        rail.append(nav)
+
+        content = Adw.ToolbarView(hexpand=True)
+        root.append(content)
+        bar = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        title = Adw.WindowTitle()
+        self._page_title = title
+        self._back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="返回方案列表", visible=False)
+        self._back.connect("clicked", lambda _: self._close_detail())
+        bar.pack_start(self._back)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._detail_key_press)
+        self.add_controller(keys)
+        bar.set_title_widget(title)
+        content.add_top_bar(bar)
+        content.set_content(self._stack)
+        pages = [
+            ("input", self._general_page),
+            ("schemes", self._schema_page),
+            ("popup", self._candidate_page),
+            ("colors", self._theme_page),
+            ("resources", self._onboarding_page),
+        ]
+        self._page_rows = {}
+        for key, page in pages:
+            self._stack.add_named(page, key)
+            item = Gtk.Box(spacing=10)
+            icon = Gtk.Image(icon_name=page.get_icon_name(), pixel_size=16, valign=Gtk.Align.CENTER)
+            icon.add_css_class("tile")
+            icon.add_css_class(key)
+            item.append(icon)
+            item.append(Gtk.Label(label=page.get_title()))
+            nav.append(item)
+            self._page_rows[key] = item.get_parent()
+
+        def select(_nav, row):
+            if row is not None:
+                self._close_detail()
+                key, page = pages[row.get_index()]
+                self._stack.set_visible_child_name(key)
+                title.set_title(page.get_title())
+                self._footer.set_visible(key in ("input", "popup", "schemes") or self._apply.get_sensitive())
+                if key == "schemes":
+                    self._request_schema()
+
+        nav.connect("row-selected", select)
+        nav.connect("row-activated", lambda _, row: self._close_detail()
+                    if row == self._page_rows["schemes"] else None)
+        self.connect("notify::is-active", lambda *_: self._request_schema()
+                     if self.is_active() and self._stack.get_visible_child_name() in ("schemes", "detail") else None)
+
+        footer = Gtk.Box(spacing=12)
+        footer.add_css_class("footer")
+        self._status = Gtk.Label(xalign=0, hexpand=True, wrap=True)
+        self._status.add_css_class("dim-label")
+        footer.append(self._status)
+        self._apply = Gtk.Button(label="应用并重启 IBus", sensitive=False)
+        self._apply.add_css_class("suggested-action")
+        self._apply.connect("clicked", self._on_apply)
+        footer.append(self._apply)
+        content.add_bottom_bar(footer)
+        self._footer = footer
+        self._set_dirty(False)
+        initial = "popup" if self._schemas_ready and self._models_ready else "resources"
+        nav.select_row(self._page_rows[initial])
+
+    def _set_dirty(self, dirty: bool) -> None:
+        self._apply.set_sensitive(dirty)
+        if not dirty and self._stack.get_visible_child_name() in ("resources", "colors"):
+            self._footer.set_visible(False)
+        self._status.set_label("有未应用的输入设置" if dirty else "输入设置已保存")
+
+    def _refresh_preview(self) -> None:
+        inline = self._inline.get_active()
+        horizontal = read_bool(self._patch, "style/horizontal", True)
+        composition = read_str(self._patch, "style/preedit_style", "preview") == "composition"
+        insert = read_str(self._patch, "style/cursor_type", "select") == "insert"
+        demo = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if horizontal else Gtk.Orientation.HORIZONTAL,
+                       spacing=1 if horizontal else 25, valign=Gtk.Align.CENTER)
+        demo.add_css_class("live-demo")
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5,
+                       valign=Gtk.Align.CENTER, margin_start=8)
+        heading = Gtk.Label(label="输入预览", xalign=0)
+        heading.add_css_class("caption-heading")
+        text.append(heading)
+        line = Gtk.Box(spacing=2)
+        line.add_css_class("verse")
+        line.set_halign(Gtk.Align.START)
+        traditional = read_bool(self._patch, "hkrime/traditional", False)
+        line.append(Gtk.Label(label="山間的" if traditional else "山间的"))
+        caret = Gtk.Box(valign=Gtk.Align.CENTER)
+        caret.add_css_class("caret")
+        words = "雲運韻允暈芸勻孕蘊隕" if traditional else "云运韵允晕芸匀孕蕴陨"
+        word = Gtk.Label(label="yun" if composition else words[0], visible=inline)
+        word.add_css_class("inline-text")
+        line.append(word if insert else caret)
+        line.append(caret if insert else word)
+        text.append(line)
+        demo.append(text)
+
+        menu = sample_menu(words[:self._page_size], horizontal)
+        menu.add_css_class("current")
+        menu.set_halign(Gtk.Align.START)
+        if not inline or not composition:
+            code = Gtk.Label(label="yun")
+            code.add_css_class("caption")
+            menu.prepend(code)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                                    vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    propagate_natural_height=True, propagate_natural_width=True,
+                                    hexpand=horizontal)
+        menu.set_margin_start(9)
+        menu.set_margin_end(12)
+        menu.set_margin_top(5)
+        menu.set_margin_bottom(7)
+        scroll.set_child(menu)
+        demo.append(scroll)
+        if self._preview.get_first_child():
+            self._preview.remove(self._preview.get_first_child())
+        self._preview.append(demo)
+
+    def _refresh_palette(self) -> None:
+        system_dark = Adw.StyleManager.get_default().get_dark()
+        dark = self._mode == "dark" or (self._mode == "auto" and system_dark)
+        rules = []
+        for key, name, light_bg, light_accent in HKRIME_THEMES:
+            bg, fg, accent = light_bg, "#20232a", light_accent
+            if key == "dark" or (system_dark if key == "system" else dark):
+                bg, accent = DARK_PALETTES.get(key, ("#232328", "#0a84ff"))
+                fg = "white"
+            selectors = [f".sample-menu.sw-{key}"]
+            if key == self._theme_id:
+                self._theme_name.set_label(name)
+                selectors.append(".sample-menu.current")
+            for selector in selectors:
+                rules.append(f"{selector} {{ background: {bg}; color: {fg}; }}")
+                rules.append(f"{selector} .chosen {{ background: {accent}; color: white; }}")
+        self._sample_css.load_from_data("\n".join(rules).encode())
+        hints = {"dark": "此配色固定使用深色", "system": "由 GNOME 主题决定，预览仅供参考"}
+        self._mode_row.set_subtitle(hints.get(self._theme_id, ""))
+        self._mode_row.set_sensitive(self._theme_settings is not None and
+                                     self._theme_id not in ("dark", "system"))
+        self._extension_link.set_visible(not self._extension_active)
+
+    def _build_onboarding_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage(title="引导", icon_name="start-here-symbolic")
+        group = Adw.PreferencesGroup()
+        page.add(group)
+        panel, body = banner(KEYCAPS)
+        panel.add_css_class("welcome")
+        group.add(panel)
+        self._welcome = Gtk.Label(xalign=0)
+        self._welcome.add_css_class("title-1")
+        body.append(self._welcome)
+        self._progress_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=26)
+        self._progress_label.add_css_class("caption")
+        body.append(self._progress_label)
+        self._progress_bar = Gtk.ProgressBar(width_request=190, halign=Gtk.Align.START)
+        self._progress_bar.add_css_class("setup-meter")
+        body.append(self._progress_bar)
+
+        setup = Adw.PreferencesGroup(title="输入与外观")
+        page.add(setup)
+        self._ob_schema_row, self._ob_schema_btn = self._resource_row(
+            setup, "高峰客语 · 雾凇拼音", "字", "azure")
+        self._ob_schema_btn.set_tooltip_text("安装方案、词典和繁简/联想表，保留用户词库并重启 IBus")
+        self._ob_schema_btn.connect("clicked", self._on_deploy_builtin_schemas)
+        self._ob_ext_row, self._ob_ext_btn = self._resource_row(
+            setup, "候选窗主题", "✦", "purple")
+        self._ob_ext_btn.connect("clicked", self._on_enable_extension)
+
+        models = Adw.PreferencesGroup(title="整句预测模型")
+        page.add(models)
+        self._ob_all_models_btn = Gtk.Button()
+        self._ob_all_models_btn.set_tooltip_text("下载完成后自动重启 IBus")
+        self._ob_all_models_btn.add_css_class("flat")
+        self._ob_all_models_btn.add_css_class("group-action")
+        self._ob_all_models_btn.connect("clicked", self._on_download_all_models)
+        models.set_header_suffix(self._ob_all_models_btn)
+        for spec in PUBLIC_MODELS:
+            hakka = spec["filename"] == "hakka.klm"
+            row, button = self._resource_row(
+                models, spec["title"], "客" if hakka else "中", "mint" if hakka else "coral")
+            button.set_tooltip_text(f"{spec['filename']} · 下载后校验 SHA-256 并重启 IBus")
+            button.connect("clicked", self._on_download_single_model, spec)
+            self._model_widgets[spec["filename"]] = (row, button)
+        self._refresh_onboarding_status()
+        return page
+
+    @staticmethod
+    def _resource_row(group, title, symbol, color):
+        row = Adw.ActionRow(title=title)
+        row.add_prefix(badge(symbol, color))
+        button = Gtk.Button(valign=Gtk.Align.CENTER)
+        row.add_suffix(button)
+        row.set_activatable_widget(button)
+        group.add(row)
+        return row, button
+
+    def _set_onboarding_busy(self, busy: bool, text: str = "", fraction: float | None = None) -> None:
+        self._busy = busy
+        self._ob_schema_btn.set_sensitive(not busy)
+        self._ob_all_models_btn.set_sensitive(not busy)
+        for _row, btn in self._model_widgets.values():
+            btn.set_sensitive(not busy)
+        self._ob_ext_btn.set_sensitive(not busy)
+        if busy:
+            self._welcome.set_label("正在安装")
+            self._progress_bar.remove_css_class("success")
+            self._progress_label.set_label(text)
+            if fraction is None:
+                self._progress_bar.pulse()
+            else:
+                self._progress_bar.set_fraction(max(0.0, min(1.0, fraction)))
+
+    def _refresh_onboarding_status(self) -> None:
+        rime_dir = user_rime_dir()
+        installed = [resource_ready(find_schema_path(rime_dir / "schemas", name))
+                     for name in ("hakka", "rime_ice")]
+        self._schemas_ready = all(installed)
+        source = "本地安装包" if find_builtin_schema_bundle() else "从 GitHub 下载"
+        if self._schemas_ready:
+            self._ob_schema_row.set_subtitle("已安装")
+            self._ob_schema_btn.set_label("重新部署")
+            self._ob_schema_btn.remove_css_class("suggested-action")
+        else:
+            missing = "缺少雾凇拼音" if installed[0] else "缺少高峰客语"
+            self._ob_schema_row.set_subtitle(f"{missing} · {source}" if any(installed) else source)
+            self._ob_schema_btn.set_label("安装方案")
+            self._ob_schema_btn.add_css_class("suggested-action")
+
+        ready = 0
+        for spec in PUBLIC_MODELS:
+            row, button = self._model_widgets[spec["filename"]]
+            target = rime_dir / "models" / spec["filename"]
+            if resource_ready(target):
+                ready += 1
+                row.set_subtitle(f"已安装 · {target.stat().st_size / (1024 * 1024):.1f} MB")
+                button.set_label("重新下载")
+            else:
+                row.set_subtitle("约 " + spec["size"])
+                button.set_label("下载")
+        self._models_ready = ready == len(PUBLIC_MODELS)
+        self._ob_all_models_btn.set_label(
+            "全部重新下载" if self._models_ready else ("补齐模型" if ready else "全部下载"))
+
+        self._extension_state = get_gnome_extension_state()
+        self._extension_active = self._extension_state == "active"
+        status, action = {
+            "active": ("已启用 · GNOME", "选主题"),
+            "installed": ("GNOME 扩展未启用", "启用"),
+            "missing": ("未检测到 GNOME 扩展", "刷新"),
+        }[self._extension_state]
+        self._ob_ext_row.set_subtitle(status)
+        self._ob_ext_btn.set_label(action)
+        done = int(self._schemas_ready) + int(self._extension_active) + ready
+        total = 2 + len(PUBLIC_MODELS)
+        self._welcome.set_label("一切就绪" if done == total else "设置 hkrime")
+        self._progress_label.set_label(f"已完成 {done} / {total} 项")
+        self._progress_bar.set_fraction(done / total)
+        if done == total:
+            self._progress_bar.add_css_class("success")
+        else:
+            self._progress_bar.remove_css_class("success")
+        self._refresh_general_info()
+        if hasattr(self, "_extension_link"):
+            self._extension_link.set_visible(not self._extension_active)
+
+    def _on_deploy_builtin_schemas(self, _btn: Gtk.Button) -> None:
+        if self._busy:
+            return
+        self._set_onboarding_busy(True, "正在部署高峰客语与雾凇拼音方案包…", None)
+
+        def worker() -> None:
+            tmp_bundle: Path | None = None
+            try:
+                bundle = find_builtin_schema_bundle()
+                if bundle is None:
+                    tmp_bundle = user_rime_dir() / ".tmp-builtin-schemas.tar.xz"
+                    url = f"{RELEASE_BASE_URL}/{BUILTIN_SCHEMA_BUNDLE_NAME}"
+
+                    def on_prog(done: int, total: int) -> None:
+                        frac = (done / total) if total > 0 else None
+                        mb = done / (1024 * 1024)
+                        msg = (
+                            f"正在下载方案包：{mb:.1f} / {total / (1024 * 1024):.1f} MB"
+                            if total > 0
+                            else f"正在下载方案包：{mb:.1f} MB"
+                        )
+                        GLib.idle_add(self._set_onboarding_busy, True, msg, frac)
+
+                    download_file_verified(url, tmp_bundle, None, on_prog)
+                    bundle = tmp_bundle
+
+                GLib.idle_add(self._set_onboarding_busy, True, "正在解压方案、词典与繁简/联想资源…", 0.9)
+                extract_schema_bundle(bundle, user_rime_dir())
+                subprocess.Popen(["ibus", "restart"])
+                GLib.idle_add(self._finish_task, True, "方案已安装，正在重启 IBus")
+            except Exception as exc:
+                GLib.idle_add(self._finish_task, False, f"部署方案失败：{exc}")
+            finally:
+                if tmp_bundle and tmp_bundle.exists():
+                    tmp_bundle.unlink(missing_ok=True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_download_single_model(self, _btn: Gtk.Button, model_spec: dict) -> None:
+        if self._busy:
+            return
+        self._download_models([model_spec])
+
+    def _on_download_all_models(self, _btn: Gtk.Button) -> None:
+        if self._busy:
+            return
+        rime_dir = user_rime_dir()
+        missing = [m for m in PUBLIC_MODELS if not resource_ready(rime_dir / "models" / m["filename"])]
+        self._download_models(missing if missing else list(PUBLIC_MODELS))
+
+    def _download_models(self, specs: list[dict]) -> None:
+        self._set_onboarding_busy(True, f"准备下载 {len(specs)} 个公开模型…", 0.0)
+
+        def worker() -> None:
+            try:
+                total_count = len(specs)
+                for idx, m in enumerate(specs, start=1):
+                    fname = m["filename"]
+                    dest = user_rime_dir() / "models" / fname
+
+                    def on_prog(done: int, total: int, name=m["title"], i=idx) -> None:
+                        frac = ((i - 1) + done / total) / total_count if total > 0 else None
+                        size = f"{done / (1024 * 1024):.1f} MB"
+                        msg = f"{i}/{total_count} · {name} · {size}"
+                        GLib.idle_add(self._set_onboarding_busy, True, msg, frac)
+
+                    download_file_verified(m["url"], dest, m.get("sha256"), on_prog)
+
+                subprocess.Popen(["ibus", "restart"])
+                GLib.idle_add(self._finish_task, True, "模型已校验，正在重启 IBus")
+            except Exception as exc:
+                GLib.idle_add(self._finish_task, False, f"模型下载失败：{exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_task(self, ok: bool, message: str) -> None:
+        self._set_onboarding_busy(False)
+        self._refresh_onboarding_status()
+        self.add_toast(Adw.Toast.new(message))
+
+    def _on_enable_extension(self, _btn: Gtk.Button) -> None:
+        if self._extension_active:
+            self._nav.select_row(self._page_rows["colors"])
+            return
+        if self._extension_state == "missing":
+            self._theme_settings = open_theme_settings()
+            self._refresh_onboarding_status()
+            self._refresh_palette()
+            if self._extension_state == "missing":
+                self.add_toast(Adw.Toast.new("未找到扩展，安装后请重新登录 GNOME"))
+            return
+        disable_ibus_tweaker_ms_theme()
+        subprocess.run(
+            ["gnome-extensions", "enable", EXT_UUID],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self._theme_settings = open_theme_settings()
+        self._refresh_onboarding_status()
+        self._refresh_palette()
+        if self._extension_active:
+            self.add_toast(Adw.Toast.new("已启用 hkrime 候选框主题扩展"))
+        else:
+            self.add_toast(Adw.Toast.new("若刚安装 .deb，请注销重登 GNOME 后自动生效"))
+
+    def _build_general_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage(title="常规", icon_name="preferences-desktop-keyboard-symbolic")
+        output = Adw.PreferencesGroup()
+        page.add(output)
+        panel, body = banner(LANDSCAPE)
+        output.add(panel)
+        caption = Gtk.Label(label="输出字形", xalign=0)
+        caption.add_css_class("caption-heading")
+        body.append(caption)
+        sample = Gtk.Label(xalign=0)
+        sample.add_css_class("verse")
+        body.append(sample)
+        picker = Gtk.Box(spacing=2, halign=Gtk.Align.START)
+        picker.add_css_class("script-picker")
+        body.append(picker)
+        simplified = Gtk.ToggleButton(label="简体")
+        traditional = Gtk.ToggleButton(label="繁體", group=simplified)
+        for button in (simplified, traditional):
+            button.add_css_class("flat")
+            picker.append(button)
+
+        def choose(button):
+            active = button.get_active()
+            sample.set_label("山間雲起時" if active else "山间云起时")
+            self._set_key("hkrime/traditional", active)
+
+        initial = read_bool(self._patch, "hkrime/traditional", False)
+        (traditional if initial else simplified).set_active(True)
+        sample.set_label("山間雲起時" if initial else "山间云起时")
+        traditional.connect("toggled", choose)
+
+        group = Adw.PreferencesGroup(title="输入辅助")
+        page.add(group)
+        features = [
+            ("Emoji 联想", "emoji", "☺", "amber", "😊  🎉", "在候选中显示匹配的表情符号"),
+            ("颜文字联想", "ywz", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
+            ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.tsv", "按自定义编码输入固定短语"),
+        ]
+        for title, key, symbol, color, example, hint in features:
+            row = Adw.ActionRow(title=title)
+            group.add(row)
+            row.set_tooltip_text(hint)
+            row.add_prefix(badge(symbol, color))
+            demo = Gtk.Label(label=example)
+            demo.add_css_class("example")
+            if key == "emoji":
+                demo.add_css_class("emoji")
+            row.add_suffix(demo)
+            key = "hkrime/" + key
+            switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=read_bool(self._patch, key, True))
+            switch.connect("notify::active", lambda sw, _p, k=key: self._set_key(k, sw.get_active()))
+            row.add_suffix(switch)
+            row.set_activatable_widget(switch)
+
+        storage = Adw.PreferencesGroup(title="本地资源")
+        page.add(storage)
+        inventory = Gtk.Box(spacing=10)
+        inventory.add_css_class("card")
+        inventory.add_css_class("inventory")
+        storage.add(inventory)
+        self._counts = []
+        for title in ("输入方案", "模型"):
+            button = Gtk.MenuButton(has_frame=False, hexpand=True)
+            line = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+            count = Gtk.Label()
+            count.add_css_class("count")
+            line.append(count)
+            line.append(Gtk.Label(label=title))
+            line.append(Gtk.Image(icon_name="pan-down-symbolic"))
+            button.set_child(line)
+            inventory.append(button)
+            self._counts.append((button, count))
+            inventory.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        folder = Gtk.Button(hexpand=True, tooltip_text=str(user_rime_dir()))
+        folder.add_css_class("flat")
+        folder.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="配置目录"))
+        folder.connect("clicked", self._on_open_dir)
+        inventory.append(folder)
+        return page
+
+    def _build_schema_page(self):
+        page = Adw.PreferencesPage(title="方案", icon_name="input-keyboard-symbolic")
+        header = Adw.PreferencesGroup()
+        page.add(header)
+        panel, body = banner(KEYCAPS)
+        header.add(panel)
+        self._schema_caption = Gtk.Label(xalign=0, label="当前方案")
+        self._schema_caption.add_css_class("caption-heading")
+        self._schema_title = Gtk.Label(xalign=0, max_width_chars=14, ellipsize=Pango.EllipsizeMode.END)
+        self._schema_title.add_css_class("title-1")
+        self._schema_note = Gtk.Label(xalign=0)
+        self._schema_note.add_css_class("dim-label")
+        for label in (self._schema_caption, self._schema_title, self._schema_note):
+            body.append(label)
+        self._schema_group = Adw.PreferencesGroup(title="输入方案")
+        page.add(self._schema_group)
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="刷新方案和引擎状态")
+        refresh.add_css_class("flat")
+        refresh.connect("clicked", lambda _: self._refresh_schema_page())
+        self._schema_group.set_header_suffix(refresh)
+        self._schema_rows = {}
+        self._schema_support = {}
+        self._schema_widgets = []
+        return page
+
+    def _refresh_schema_page(self):
+        self._refresh_general_info()
+        self._request_schema()
+
+    def _populate_schemas(self):
+        for widget in self._schema_widgets:
+            self._schema_group.remove(widget)
+        self._schema_widgets.clear()
+        self._schema_rows.clear()
+        self._schema_support.clear()
+        try:
+            self._enabled = {entry["schema"] for entry in schema_entries()}
+            self._previous = str(read_toml_file(state_toml_path()).get("previously_selected_schema") or "")
+        except (OSError, ValueError, AttributeError, tomllib.TOMLDecodeError) as exc:
+            self._enabled, self._previous = set(), ""
+            self._schema_group.set_description(f"无法读取配置：{exc}")
+            self._update_schema_rows()
+            return
+        self._schema_group.set_description("")
+        for name, version, key, kind, level, note in self._schemas:
+            if not kind:
+                continue
+            unsupported = level == "unsupported"
+            self._schema_support[key] = (level, note)
+            if unsupported:
+                subtitle = f"{kind} · {note}"
+            elif level == "degraded":
+                subtitle = f"{kind} · {note}"
+            else:
+                subtitle = f"{kind} · v{version}" if version else kind
+            row = Adw.ActionRow(activatable=True, use_markup=False, title=name, subtitle=subtitle)
+            row.connect("activated", lambda _, k=key: self._show_detail(k))
+            icon = badge(*RESOURCE_BADGES.get(key, (name[0], "azure")))
+            if unsupported:
+                icon.set_opacity(0.38)
+                row.add_css_class("dim-label")
+            row.add_prefix(icon)
+            select = Gtk.Button(label="使用", width_request=70, valign=Gtk.Align.CENTER)
+            select.add_css_class("flat")
+            select.connect("clicked", lambda _, k=key: self._request_schema(k))
+            is_active = False if unsupported else self._schema_changes.get(key, key in self._enabled)
+            toggle = Gtk.Switch(
+                active=is_active,
+                sensitive=not unsupported,
+                valign=Gtk.Align.CENTER,
+                tooltip_text=note if unsupported else f"启用{name}",
+            )
+            toggle.connect("notify::active", self._toggle_schema, key)
+            controls = Gtk.Box(spacing=12)
+            controls.append(select)
+            controls.append(toggle)
+            row.add_suffix(controls)
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", opacity=.35 if unsupported else .55))
+            self._schema_group.add(row)
+            self._schema_widgets.append(row)
+            self._schema_rows[key] = (name, select, toggle)
+        if not self._schema_rows:
+            guide = Gtk.Button(label="前往引导安装方案")
+            guide.connect("clicked", lambda _: self._nav.select_row(self._page_rows["resources"]))
+            self._schema_widgets.append(guide)
+            self._schema_group.add(guide)
+        self._update_schema_rows()
+
+    def _detail_key_press(self, _, key, code, state):
+        if self._detail_key and (key == Gdk.KEY_Escape or
+                                 (key == Gdk.KEY_Left and state & Gdk.ModifierType.ALT_MASK)):
+            self._close_detail()
+            return True
+        return False
+
+    def _close_detail(self):
+        if not self._detail_key:
+            return
+        key, self._detail_key = self._detail_key, None
+        self._back.set_visible(False)
+        self._page_title.set_title("方案")
+        self._stack.set_visible_child_name("schemes")
+        self._stack.remove(self._detail)
+        self._detail = None
+        if key in self._schema_rows:
+            self._schema_widgets[list(self._schema_rows).index(key)].grab_focus()
+
+    def _show_detail(self, key):
+        name, select, toggle = self._schema_rows[key]
+        _, version, _, kind, level, note = next(item for item in self._schemas if item[2] == key)
+        unsupported = level == "unsupported"
+        try:
+            doc = read_schema_doc(find_schema_path(user_rime_dir() / "schemas", key))
+            options = table_settings(key, doc) if (kind == "码表" and not unsupported) else {}
+        except (OSError, KeyError, AttributeError, TypeError, ValueError, tomllib.TOMLDecodeError) as exc:
+            self.add_toast(Adw.Toast.new(f"无法读取方案：{exc}"))
+            return
+        self._close_detail()
+        self._detail_key = key
+        page = self._detail = Adw.PreferencesPage()
+        self._stack.add_named(page, "detail")
+        self._page_title.set_title("方案详情")
+        self._back.set_visible(True)
+        self._stack.set_visible_child(page)
+        self._back.grab_focus()
+        actions = Adw.PreferencesGroup()
+        page.add(actions)
+        summary = Adw.ActionRow(title=name, use_markup=False,
+                                subtitle=f"{kind} · {note}" if note else (f"{kind} · v{version}" if version else kind))
+        icon = badge(*RESOURCE_BADGES.get(key, (name[0], "azure")))
+        if unsupported:
+            icon.set_opacity(0.4)
+        summary.add_prefix(icon)
+        use = Gtk.Button(valign=Gtk.Align.CENTER)
+        use.add_css_class("suggested-action")
+        use.connect("clicked", lambda _: self._request_schema(key))
+        for prop in ("label", "sensitive", "visible"):
+            select.bind_property(prop, use, prop, GObject.BindingFlags.SYNC_CREATE)
+        summary.add_suffix(use)
+        actions.add(summary)
+        enabled = Adw.SwitchRow(
+            title="启用方案",
+            subtitle="桌面端已强制禁用：请在 [schema].layouts 中声明 \"qwerty\" 或 \"physic\"" if unsupported else "",
+        )
+        toggle.bind_property("active", enabled, "active",
+                             GObject.BindingFlags.SYNC_CREATE | GObject.BindingFlags.BIDIRECTIONAL)
+        toggle.bind_property("sensitive", enabled, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        actions.add(enabled)
+        if level != "native":
+            compat_row = Adw.ActionRow(
+                title="桌面端兼容性评估",
+                subtitle=note if level == "degraded" else f"{note}（需在 layouts 中加入 qwerty 或 physic）",
+                use_markup=False,
+            )
+            actions.add(compat_row)
+        if options:
+            options.update(self._table_changes.get(key, {}))
+            group = Adw.PreferencesGroup(title="码表输入")
+            page.add(group)
+            for field, title, hint in (
+                ("auto_select", "满码自动上屏（顶功）", "满码时自动提交唯一匹配的候选"),
+                ("enable_completion", "编码补全提示", "输入前几码即可显示含后续编码的候选"),
+            ):
+                row = Adw.SwitchRow(title=title, subtitle=hint, active=options[field])
+                row.connect("notify::active", lambda sw, _, f=field:
+                            self._set_table_option(key, f, sw.get_active()))
+                group.add(row)
+            length = options["max_code_length"]
+            lengths = sorted({0, 2, 3, 4, 5, 6, length})
+            limit = Adw.ComboRow(title="最大码长", subtitle="满码后再输入下一码，会确认上一段首选",
+                                 model=Gtk.StringList.new(
+                [f"{n} 码" if n else "不限" for n in lengths]), selected=lengths.index(length))
+            limit.connect("notify::selected", lambda row, _:
+                          self._set_table_option(key, "max_code_length", lengths[row.get_selected()]))
+            group.add(limit)
+        elif kind in ("音码", "双拼") and not unsupported:
+            group = Adw.PreferencesGroup(title="整句预测")
+            page.add(group)
+            prefix = f"hkrime/schemas/{key}/"
+            legacy = read_bool(self._patch, "hkrime/grammar", True)
+            grammar = Adw.SwitchRow(title="整句语法模型", subtitle="使用跨词语法优化整句候选",
+                                    active=read_bool(self._patch, prefix + "grammar", legacy))
+            grammar.connect("notify::active", lambda sw, _: self._set_key(prefix + "grammar", sw.get_active()))
+            group.add(grammar)
+        schema = doc["schema"]
+        lexicon = doc.get("lexicon") or {}
+        info = Adw.PreferencesGroup(title="方案信息")
+        page.add(info)
+        authors = schema.get("author")
+        if isinstance(authors, list):
+            authors = "、".join(map(str, authors))
+        sources = lexicon.get("sources")
+        if isinstance(sources, list) and sources:
+            dictionary = ", ".join(
+                str(s["file"] if isinstance(s, dict) else s) for s in sources if s
+            )
+        else:
+            dictionary = lexicon.get("dictionary")
+        script = {"hans": "简体", "hant": "繁体"}.get(schema.get("script") or lexicon.get("script"))
+        if dictionary and script:
+            dictionary = f"{dictionary} · {script}"
+        layouts = _extract_layouts(doc)
+        layout = " / ".join(LAYOUT_LABELS.get(k, str(k)) for k in layouts if k)
+        for title, value in (("方案标识", key), ("作者", authors), ("词库", dictionary), ("方案键盘", layout)):
+            if value:
+                row = Adw.ActionRow(title=title)
+                label = Gtk.Label(label=str(value), selectable=True, max_width_chars=32, xalign=1,
+                                  ellipsize=Pango.EllipsizeMode.END, tooltip_text=str(value))
+                label.set_width_chars(min(32, sum(1 if c.isascii() else 2 for c in str(value))))
+                label.add_css_class("dim-label")
+                row.add_suffix(label)
+                info.add(row)
+        if schema.get("description"):
+            description = Adw.ActionRow(title="简介", use_markup=False)
+            description.set_subtitle(str(schema["description"]).strip())
+            info.add(description)
+        guide = Adw.PreferencesGroup(title="使用说明")
+        if kind == "码表" and isinstance(doc.get("table"), dict):
+            table = doc["table"]
+            display_map = table.get("display_map")
+            if isinstance(display_map, dict) and display_map:
+                hint = "   ".join(f"{a} → {b}" for a, b in display_map.items())
+            else:
+                display = table.get("display_xlit", {})
+                pairs = zip(display.get("from", ""), display.get("to", ""))
+                hint = "   ".join(f"{a} → {b}" for a, b in pairs)
+            codes = Adw.ActionRow(title="按编码输入，空格确认首选", use_markup=False)
+            codes.set_subtitle(hint or str(table.get("alphabet", "")))
+            guide.add(codes)
+        elif kind == "双拼" and isinstance(doc.get("double_pinyin"), dict):
+            initials = doc["double_pinyin"].get("initials", {})
+            guide.add(Adw.ActionRow(title="先输入声母键，再输入韵母键", use_markup=False,
+                subtitle="   ".join(f"{a} → {b}" for a, b in initials.items()) if isinstance(initials, dict) else ""))
+        elif kind == "音码" and isinstance(doc.get("phonology"), dict):
+            phonology = doc["phonology"]
+            mg = phonology.get("multigraph_initials") or phonology.get("initials", {}).get("multigraphs")
+            codas = phonology.get("codas") or phonology.get("finals", {}).get("codas")
+            suf = phonology.get("suffix_only") or phonology.get("finals", {}).get("suffix_only")
+            for title, values in (("组合声母", mg), ("韵尾", codas), ("后缀", suf)):
+                if values:
+                    guide.add(Adw.ActionRow(title=title, subtitle=" / ".join(map(str, values)), use_markup=False))
+        page.add(guide)
+
+    def _set_table_option(self, key, field, value):
+        self._table_changes.setdefault(key, {})[field] = value
+        self._set_dirty(True)
+
+    def _toggle_schema(self, toggle, _, key):
+        level, _ = self._schema_support.get(key, ("native", ""))
+        if level == "unsupported":
+            if toggle.get_active():
+                toggle.set_active(False)
+            return
+        if toggle.get_active() == (key in self._enabled):
+            self._schema_changes.pop(key, None)
+        else:
+            self._schema_changes[key] = toggle.get_active()
+        self._set_dirty(True)
+        self._update_schema_rows()
+
+    def _update_schema_rows(self):
+        current = self._active_schema or self._previous
+        self._schema_caption.set_label("正在使用" if self._active_schema else "上次使用")
+        self._schema_title.set_label(self._schema_rows[current][0] if current in self._schema_rows
+                                     else current or "未选择方案")
+        count = sum(
+            toggle.get_active()
+            for key, (_, _, toggle) in self._schema_rows.items()
+            if self._schema_support.get(key, ("native", ""))[0] != "unsupported"
+        )
+        self._schema_note.set_label(f"已选 {count} 项 · 应用后生效" if self._schema_changes
+                                    else f"已启用 {count} 个方案")
+        for key, (_, select, toggle) in self._schema_rows.items():
+            level, _ = self._schema_support.get(key, ("native", ""))
+            if level == "unsupported":
+                if toggle.get_active():
+                    toggle.set_active(False)
+                toggle.set_sensitive(False)
+                select.set_visible(False)
+                select.set_sensitive(False)
+                continue
+            active = key == self._active_schema
+            enabled = toggle.get_active()
+            toggle.set_sensitive(not self._schema_pending and not active and (not enabled or count > 1))
+            select.set_visible(enabled)
+            select.set_label("使用中" if active else "待应用" if key not in self._enabled else "使用")
+            select.set_sensitive(not active and not self._schema_pending and key in self._enabled)
+
+    def _request_schema(self, key=None):
+        if self._schema_pending:
+            return
+        self._schema_pending = True
+        self._update_schema_rows()
+
+        def worker():
+            try:
+                current, _, _ = schema_request(key)
+                GLib.idle_add(self._schema_result, current, key)
+            except (GLib.Error, OSError, subprocess.SubprocessError):
+                current = ""
+                if key:
+                    try:
+                        current, _, _ = schema_request()
+                    except (GLib.Error, OSError, subprocess.SubprocessError):
+                        pass
+                GLib.idle_add(self._schema_result, current, key)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _schema_result(self, current, requested):
+        self._schema_pending = False
+        self._active_schema = current
+        if current:
+            self._schema_retry = 0
+            self._previous = current
+            if current in self._schema_rows and not self._schema_rows[current][2].get_active():
+                self._schema_rows[current][2].set_active(True)
+        if requested and requested != current:
+            self.add_toast(Adw.Toast.new("未能切换，请确认已启用 HKRIME 并完成方案部署"))
+        self._update_schema_rows()
+        if not current and self._schema_retry:
+            self._schema_retry -= 1
+            self._schema_note.set_label("正在等待输入引擎…")
+            GLib.timeout_add(1000, self._request_schema)
+        elif not current:
+            self._schema_note.set_label("未连接引擎 · 启用 HKRIME 后刷新")
+
+    def _build_candidate_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage(title="候选窗", icon_name="view-list-symbolic")
+        sample = Adw.PreferencesGroup()
+        panel, self._preview = banner(SKY, fit=Gtk.ContentFit.CONTAIN)
+        panel.add_css_class("sky")
+        self._preview.set_margin_start(0)
+        self._preview.set_halign(Gtk.Align.FILL)
+        sample.add(panel)
+        page.add(sample)
+
+        def choice(group, title, icon, color, key, options, current):
+            row = Adw.ActionRow(title=title)
+            row.add_prefix(badge(icon, color))
+            row.add_suffix(segmented(options, current, lambda value: self._set_key(key, value)))
+            group.add(row)
+            return row
+
+        layout = Adw.PreferencesGroup(title="候选排列")
+        page.add(layout)
+        choice(layout, "排列方向", "☷", "azure", "style/horizontal",
+               [(True, "横排"), (False, "竖排")], read_bool(self._patch, "style/horizontal", True))
+        size = Adw.SpinRow.new_with_range(3, 9, 1)
+        size.set_title("每页候选词")
+        size.add_prefix(badge("＃", "mint"))
+        size.set_value(self._page_size)
+        size.connect("notify::value", self._on_page_size_changed)
+        layout.add(size)
+
+        edit = Adw.PreferencesGroup(title="行内预编辑")
+        page.add(edit)
+        self._inline = Adw.SwitchRow(title="在输入框中预览",
+                                     active=read_bool(self._patch, "style/inline_preedit", True))
+        self._inline.add_prefix(badge("文", "purple"))
+        self._inline.connect("notify::active", lambda row, _: self._set_key(
+            "style/inline_preedit", row.get_active()))
+        edit.add(self._inline)
+        style = choice(edit, "预览内容", "字", "coral", "style/preedit_style", PREEDIT_STYLES,
+                       read_str(self._patch, "style/preedit_style", "preview"))
+        cursor = choice(edit, "光标位置", "Ⅰ", "amber", "style/cursor_type", CURSOR_TYPES,
+                        read_str(self._patch, "style/cursor_type", "select"))
+        for row in (style, cursor):
+            self._inline.bind_property("active", row, "visible", GObject.BindingFlags.SYNC_CREATE)
+        return page
+
+    def _resource_popover(self, title: str, entries: list[tuple[str, str, str]]) -> Gtk.Popover:
+        popover = Gtk.Popover(position=Gtk.PositionType.TOP)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, width_request=264)
+        content.add_css_class("resource-list")
+        popover.set_child(content)
+        header = Gtk.Box(spacing=12)
+        header.add_css_class("resource-header")
+        heading = Gtk.Label(label=title, xalign=0, hexpand=True)
+        heading.add_css_class("heading")
+        header.append(heading)
+        if entries:
+            copy = Gtk.Button(icon_name="edit-copy-symbolic", tooltip_text="复制全部标识")
+            copy.add_css_class("flat")
+            copy.connect("clicked", self._copy_resource_ids, popover,
+                         "\n".join(identifier for _, _, identifier in entries))
+            header.append(copy)
+        content.append(header)
+        content.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        if not entries:
+            guide = Gtk.Button(label="暂无资源，前往引导安装")
+            guide.add_css_class("flat")
+            guide.connect("clicked", lambda _: popover.popdown())
+            guide.connect("clicked", lambda _: self._nav.select_row(self._page_rows["resources"]))
+            content.append(guide)
+            return popover
+
+        rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for name, detail, identifier in entries:
+            row = Gtk.Box(spacing=12, tooltip_text=identifier)
+            row.add_css_class("resource-item")
+            row.append(badge(*RESOURCE_BADGES.get(identifier, (name[0].upper(), "azure"))))
+            label = Gtk.Label(label=name, xalign=0, hexpand=True, single_line_mode=True,
+                              ellipsize=Pango.EllipsizeMode.END, max_width_chars=18)
+            row.append(label)
+            meta = Gtk.Label(label=detail, single_line_mode=True,
+                             ellipsize=Pango.EllipsizeMode.END, max_width_chars=12)
+            meta.add_css_class("meta")
+            row.append(meta)
+            rows.append(row)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    propagate_natural_height=True, max_content_height=320)
+        scroll.set_child(rows)
+        content.append(scroll)
+        return popover
+
+    def _copy_resource_ids(self, button, popover, text):
+        button.get_clipboard().set(text)
+        popover.popdown()
+        self.add_toast(Adw.Toast.new("已复制资源标识"))
+
+    def _refresh_general_info(self) -> None:
+        rime_dir = user_rime_dir()
+        self._schemas = [schema_info(path) for path in discover_schema_paths(rime_dir / "schemas")]
+        self._populate_schemas()
+        schemas = [item[:3] for item in self._schemas]
+        models = [model_info(path) for path in sorted((rime_dir / "models").glob("*"))
+                  if not path.name.endswith(".part") and resource_ready(path)]
+        for (button, count), title, entries in zip(
+                self._counts, ("已安装的输入方案", "已安装的模型"), (schemas, models)):
+            count.set_label(str(len(entries)))
+            button.set_popover(self._resource_popover(title, entries))
+
+    def _build_theme_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage(title="主题", icon_name="preferences-desktop-appearance-symbolic")
+        settings = self._theme_settings
+        self._mode = settings.get_string("color-mode") if settings else "auto"
+        current = (settings.get_string("theme-id") if settings else
+                   read_str(self._patch, "style/color_scheme", "default"))
+        self._theme_id = current if current in {t[0] for t in HKRIME_THEMES} else "system"
+
+        header = Adw.PreferencesGroup()
+        page.add(header)
+        panel, body = banner(palette_art())
+        panel.add_css_class("palette")
+        header.add(panel)
+        self._theme_name = Gtk.Label(xalign=0)
+        self._theme_name.add_css_class("title-2")
+        body.append(self._theme_name)
+        preview = sample_menu("云运韵")
+        preview.add_css_class("current")
+        body.append(preview)
+
+        self._mode_row = Adw.ActionRow(title="外观")
+        self._mode_row.add_prefix(badge("◐", "purple"))
+        self._mode_row.add_suffix(segmented(COLOR_MODES, self._mode, self._on_color_mode_changed))
+        appearance = Adw.PreferencesGroup()
+        appearance.add(self._mode_row)
+        page.add(appearance)
+        palette = Adw.PreferencesGroup(title="候选窗配色")
+        page.add(palette)
+        self._extension_link = Gtk.Button(label="前往引导启用扩展")
+        self._extension_link.add_css_class("flat")
+        self._extension_link.connect("clicked", lambda _: self._nav.select_row(self._page_rows["resources"]))
+        palette.set_header_suffix(self._extension_link)
+        grid = Gtk.Grid(column_homogeneous=True, row_spacing=10, column_spacing=12)
+        palette.add(grid)
+        first = None
+        for index, (key, name, *_colors) in enumerate(HKRIME_THEMES):
+            button = Gtk.ToggleButton(group=first)
+            button.update_property([Gtk.AccessibleProperty.LABEL], [name])
+            button.add_css_class("theme-card")
+            if first is None:
+                first = button
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                              margin_top=10, margin_bottom=8, margin_start=7, margin_end=7)
+            tile = sample_menu("云运韵", numbered=False)
+            tile.add_css_class("sw-" + key)
+            tile.set_halign(Gtk.Align.CENTER)
+            content.append(tile)
+            caption = Gtk.Overlay()
+            caption.set_child(Gtk.Label(label=name))
+            caption.add_overlay(Gtk.Image(icon_name="object-select-symbolic", halign=Gtk.Align.END))
+            content.append(caption)
+            button.set_child(content)
+            button.set_active(key == self._theme_id)
+            button.connect("toggled", self._on_theme_toggled, key)
+            grid.attach(button, index % 3, index // 3, 1, 1)
+        return page
+
+    def _on_color_mode_changed(self, mode: str) -> None:
+        if self._theme_settings is not None:
+            self._mode = mode
+            self._theme_settings.set_string("color-mode", mode)
+            self._refresh_palette()
+
+    def _on_theme_toggled(self, radio: Gtk.ToggleButton, theme_id: str) -> None:
+        if not radio.get_active():
+            return
+        if self._theme_settings is not None:
+            if theme_id != "system":
+                disable_ibus_tweaker_ms_theme()
+            self._theme_settings.set_string("theme-id", theme_id)
+
+        self._theme_id = theme_id
+        self._refresh_palette()
+        # Theme changes are immediate. Keep pending input settings in memory.
+        saved = load_patch()
+        if theme_id == "system":
+            saved.pop("style/color_scheme", None)
+            self._patch.pop("style/color_scheme", None)
+        else:
+            saved["style/color_scheme"] = theme_id
+            self._patch["style/color_scheme"] = theme_id
+        try:
+            save_patch(saved)
+        except Exception as exc:
+            self.add_toast(Adw.Toast.new(f"写入配置失败：{exc}"))
+            return
+
+    def _set_key(self, key: str, value: object) -> None:
+        self._patch[key] = value
+        if key.startswith("style/") or key == "hkrime/traditional":
+            self._refresh_preview()
+        self._set_dirty(True)
+
+    def _on_page_size_changed(self, row: Adw.SpinRow, _p) -> None:
+        self._page_size = int(row.get_value())
+        self._refresh_preview()
+        self._page_size_dirty = True
+        self._set_dirty(True)
+
+    def _on_open_dir(self, _btn: Gtk.Button) -> None:
+        rime_dir = user_rime_dir()
+        rime_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(rime_dir)])
+
+    def _on_apply(self, _btn: Gtk.Button) -> None:
+        self._apply_now()
+
+    def _apply_now(self):
+        self.set_sensitive(True)
+        try:
+            for key, changes in self._table_changes.items():
+                save_table_settings(key, changes)
+            self._table_changes.clear()
+            save_patch(self._patch)
+            if self._page_size_dirty or self._schema_changes:
+                save_defaults(self._page_size if self._page_size_dirty else None, self._schema_changes)
+                self._page_size_dirty = False
+                self._schema_changes.clear()
+                detail = self._detail_key
+                self._close_detail()
+                self._populate_schemas()
+                if detail in self._schema_rows:
+                    self._show_detail(detail)
+            if "style/horizontal" in self._patch:
+                disable_ibus_tweaker_orientation_lock()
+            subprocess.Popen(["ibus", "restart"])
+            self._set_dirty(False)
+            self._active_schema = ""
+            self._update_schema_rows()
+            self._schema_retry = 6
+            GLib.timeout_add(1000, self._request_schema)
+            self.add_toast(Adw.Toast.new("已保存配置，正在重启 IBus"))
+        except Exception as exc:
+            self.add_toast(Adw.Toast.new(f"保存失败：{exc}"))
+
+
+class RimeSetupApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id="im.hkrime.IBusHkrimeSetup",
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(PREFERENCES_CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self) -> None:
+        Gtk.Window.set_default_icon_name("hkrime")
+        win = self.get_active_window()
+        if win is None:
+            win = RimePreferencesWindow(self)
+        win.present()
+
+
+def main() -> int:
+    app = RimeSetupApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
