@@ -26,13 +26,13 @@ HkHandwriting* ibus_hkrime_get_handwriting(void) {
   if (!g_user_data_dir) {
     g_user_data_dir = build_ibus_hkrime_user_data_dir();
   }
-  gchar* user_model = g_build_filename(g_user_data_dir, "models", "hkhw_v1_int8.bin", NULL);
+  gchar* user_model = g_build_filename(g_user_data_dir, "models", "hkhw.bin", NULL);
   if (g_file_test(user_model, G_FILE_TEST_IS_REGULAR)) {
     g_hk_hw = hk_hw_open(user_model);
   }
   g_free(user_model);
   if (!g_hk_hw) {
-    gchar* shared_model = g_build_filename(IBUS_HKRIME_SHARED_DATA_DIR, "models", "hkhw_v1_int8.bin", NULL);
+    gchar* shared_model = g_build_filename(IBUS_HKRIME_SHARED_DATA_DIR, "models", "hkhw.bin", NULL);
     if (g_file_test(shared_model, G_FILE_TEST_IS_REGULAR)) {
       g_hk_hw = hk_hw_open(shared_model);
     }

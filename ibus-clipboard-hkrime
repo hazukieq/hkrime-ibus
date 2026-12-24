@@ -1,0 +1,372 @@
+#!/usr/bin/python3
+"""Native GNOME (GTK4 + Libadwaita 1.x) Clipboard History panel for ibus-hkrime.
+
+Aligned with Android HardwareClipboardOverlay and Windows ToolPanelWindow(kClipboard):
+- Records system clipboard text into ~/.config/ibus/hkrime/clipboard_history.tsv
+- Supports pinning (★ / P), deleting (× / Del), keyboard (↑↓ / Enter / 1-9 / Esc),
+  and click-to-commit via IBus D-Bus QueueCommit.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+
+BUS_NAME = "im.hkrime.Hkrime"
+OBJ_PATH = "/im/hkrime/Hkrime/Schemas"
+IFACE_NAME = "im.hkrime.Hkrime.Schemas"
+
+USER_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ibus" / "hkrime"
+HISTORY_FILE = USER_CONFIG_DIR / "clipboard_history.tsv"
+MAX_ENTRIES = 80
+
+CSS = """
+.clip-hint {
+    font-size: 0.85em;
+    opacity: 0.65;
+    padding: 6px 14px 2px 14px;
+}
+list.clip-list {
+    background: transparent;
+    padding: 4px 10px 10px 10px;
+}
+list.clip-list > row {
+    border-radius: 10px;
+    margin: 2px 0;
+    padding: 6px 10px;
+}
+.clip-pin-btn, .clip-del-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0 6px;
+    border-radius: 7px;
+}
+"""
+
+_ibus_conn: Gio.DBusConnection | None = None
+
+
+def _get_ibus_conn() -> Gio.DBusConnection | None:
+    global _ibus_conn
+    if _ibus_conn is not None and not _ibus_conn.is_closed():
+        return _ibus_conn
+    try:
+        address = subprocess.check_output(
+            ["ibus", "address"], text=True, timeout=1.5
+        ).strip()
+        _ibus_conn = Gio.DBusConnection.new_for_address_sync(
+            address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        return _ibus_conn
+    except Exception:
+        _ibus_conn = None
+        return None
+
+
+def queue_commit(text: str) -> None:
+    global _ibus_conn
+    if not text:
+        return
+    conn = _get_ibus_conn()
+    if conn is None:
+        return
+    try:
+        conn.call(
+            BUS_NAME,
+            OBJ_PATH,
+            IFACE_NAME,
+            "QueueCommit",
+            GLib.Variant("(s)", (text,)),
+            GLib.VariantType.new("(b)"),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2500,
+            None,
+            None,
+            None,
+        )
+    except Exception:
+        _ibus_conn = None
+
+
+@dataclass
+class ClipEntry:
+    entry_id: int
+    pinned: bool
+    ts_ms: int
+    text: str
+
+
+class ClipboardStore:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.entries: list[ClipEntry] = []
+        self._next_id = 1
+        self.load()
+
+    def load(self) -> None:
+        self.entries.clear()
+        if not self.path.is_file():
+            return
+        try:
+            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split("\t", 3)
+                if len(parts) < 4:
+                    continue
+                try:
+                    eid = int(parts[0])
+                    pinned = parts[1] == "1"
+                    ts = int(parts[2])
+                except ValueError:
+                    continue
+                text = (
+                    parts[3]
+                    .replace("\\n", "\n")
+                    .replace("\\r", "\r")
+                    .replace("\\t", "\t")
+                    .replace("\\\\", "\\")
+                )
+                if not text:
+                    continue
+                self.entries.append(ClipEntry(eid, pinned, ts, text))
+                self._next_id = max(self._next_id, eid + 1)
+            self._sort()
+        except Exception:
+            pass
+
+    def _sort(self) -> None:
+        self.entries.sort(key=lambda e: (not e.pinned, -e.ts_ms))
+
+    def save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lines = []
+            for e in self.entries:
+                esc = (
+                    e.text.replace("\\", "\\\\")
+                    .replace("\t", "\\t")
+                    .replace("\r", "\\r")
+                    .replace("\n", "\\n")
+                )
+                lines.append(f"{e.entry_id}\t{'1' if e.pinned else '0'}\t{e.ts_ms}\t{esc}")
+            tmp = self.path.with_suffix(".tsv.tmp")
+            tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            tmp.replace(self.path)
+        except Exception:
+            pass
+
+    def record(self, text: str) -> bool:
+        clean = text.strip()
+        if not clean:
+            return False
+        now = int(time.time() * 1000)
+        for e in self.entries:
+            if e.text == text:
+                e.ts_ms = now
+                self._sort()
+                self.save()
+                return True
+        self.entries.insert(0, ClipEntry(self._next_id, False, now, text))
+        self._next_id += 1
+        self._sort()
+        if len(self.entries) > MAX_ENTRIES:
+            unpinned = [e for e in self.entries if not e.pinned]
+            while len(self.entries) > MAX_ENTRIES and unpinned:
+                victim = unpinned.pop()
+                self.entries.remove(victim)
+        self.save()
+        return True
+
+    def toggle_pin(self, entry_id: int) -> None:
+        for e in self.entries:
+            if e.entry_id == entry_id:
+                e.pinned = not e.pinned
+                break
+        self._sort()
+        self.save()
+
+    def delete(self, entry_id: int) -> None:
+        self.entries = [e for e in self.entries if e.entry_id != entry_id]
+        self.save()
+
+
+class ClipboardWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title="剪切板历史")
+        self.set_default_size(460, 440)
+        self.store = ClipboardStore(HISTORY_FILE)
+
+        header = Adw.HeaderBar()
+        title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_box.append(Gtk.Label(label="剪切板历史", css_classes=["heading"]))
+        header.set_title_widget(title_box)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.append(header)
+        root.append(
+            Gtk.Label(
+                label="单击条目上屏 · ★ 置顶 · × 删除 · 1-9 / Enter · P / Del · Esc 关闭",
+                xalign=0.0,
+                css_classes=["clip-hint"],
+            )
+        )
+
+        self.listbox = Gtk.ListBox(
+            selection_mode=Gtk.SelectionMode.SINGLE,
+            activate_on_single_click=True,
+            css_classes=["clip-list"],
+        )
+        self.listbox.connect("row-activated", self._on_row_activated)
+
+        scroller = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        scroller.set_child(self.listbox)
+        root.append(scroller)
+        self.set_content(root)
+
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        self.clipboard = Gdk.Display.get_default().get_clipboard()
+        self.clipboard.connect("changed", self._on_clipboard_changed)
+        self._pull_current_clipboard()
+        self._rebuild_rows()
+
+    def _pull_current_clipboard(self) -> None:
+        try:
+            self.clipboard.read_text_async(None, self._on_clipboard_text_ready)
+        except Exception:
+            pass
+
+    def _on_clipboard_changed(self, _cb: Gdk.Clipboard) -> None:
+        self._pull_current_clipboard()
+
+    def _on_clipboard_text_ready(self, cb: Gdk.Clipboard, res: Gio.AsyncResult) -> None:
+        try:
+            text = cb.read_text_finish(res)
+            if text and self.store.record(text):
+                self._rebuild_rows()
+        except Exception:
+            pass
+
+    def _rebuild_rows(self) -> None:
+        while (child := self.listbox.get_first_child()) is not None:
+            self.listbox.remove(child)
+        if not self.store.entries:
+            row = Gtk.ListBoxRow(selectable=False, activatable=False)
+            lbl = Gtk.Label(label="暂无剪贴板历史", margin_top=36, margin_bottom=36)
+            lbl.add_css_class("dim-label")
+            row.set_child(lbl)
+            self.listbox.append(row)
+            return
+        for idx, entry in enumerate(self.store.entries):
+            row = Gtk.ListBoxRow()
+            row._clip_entry = entry  # type: ignore[attr-defined]
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+            preview = " ".join(entry.text.splitlines()).strip()
+            if len(preview) > 80:
+                preview = preview[:79] + "…"
+            prefix = f"{idx + 1}. " if idx < 9 else ""
+            lbl = Gtk.Label(label=prefix + preview, xalign=0.0, hexpand=True, ellipsize=3)
+            box.append(lbl)
+
+            pin_btn = Gtk.Button(
+                label="★" if entry.pinned else "☆",
+                tooltip_text="置顶 / 取消置顶",
+                css_classes=["flat", "clip-pin-btn"],
+            )
+            pin_btn.connect("clicked", lambda _b, eid=entry.entry_id: self._toggle_pin(eid))
+            box.append(pin_btn)
+
+            del_btn = Gtk.Button(
+                label="×",
+                tooltip_text="删除",
+                css_classes=["flat", "clip-del-btn"],
+            )
+            del_btn.connect("clicked", lambda _b, eid=entry.entry_id: self._delete(eid))
+            box.append(del_btn)
+
+            row.set_child(box)
+            self.listbox.append(row)
+        first = self.listbox.get_row_at_index(0)
+        if first is not None:
+            self.listbox.select_row(first)
+
+    def _toggle_pin(self, entry_id: int) -> None:
+        self.store.toggle_pin(entry_id)
+        self._rebuild_rows()
+
+    def _delete(self, entry_id: int) -> None:
+        self.store.delete(entry_id)
+        self._rebuild_rows()
+
+    def _commit_entry(self, entry: ClipEntry) -> None:
+        queue_commit(entry.text)
+
+    def _on_row_activated(self, _lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        entry = getattr(row, "_clip_entry", None)
+        if entry is not None:
+            self._commit_entry(entry)
+
+    def _on_key_pressed(self, _ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+            return True
+        if ord("1") <= keyval <= ord("9"):
+            idx = keyval - ord("1")
+            if idx < len(self.store.entries):
+                self._commit_entry(self.store.entries[idx])
+                return True
+        row = self.listbox.get_selected_row()
+        entry = getattr(row, "_clip_entry", None) if row else None
+        if entry is not None:
+            if keyval in (Gdk.KEY_p, Gdk.KEY_P):
+                self._toggle_pin(entry.entry_id)
+                return True
+            if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
+                self._delete(entry.entry_id)
+                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_space):
+                self._commit_entry(entry)
+                return True
+        return False
+
+
+class ClipboardApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="im.hkrime.Clipboard")
+        self.win: ClipboardWindow | None = None
+
+    def do_activate(self) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        if self.win is None:
+            self.win = ClipboardWindow(self)
+        self.win.present()
+
+
+def main() -> int:
+    app = ClipboardApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -13,4 +13,7 @@ const char* hkrime_enabled_schema_id(guint index);
 void hkrime_apply_preferences(HkSession* session, const char* id);
 void hkrime_remember_schema(const char* id);
 void hkrime_set_style(const char* name, const char* value);
+void hkrime_save_peripheral_pref(const char* key, const char* value);
+void hkrime_save_input_bool(const char* key, gboolean value);
+void hkrime_set_schema_enabled(const char* id, gboolean enabled);
 G_END_DECLS

@@ -25,9 +25,14 @@
   spacing: 2px;
   margin: 4px 6px;
   min-width: 128px;
+  max-width: 560px;
   border-radius: 10px !important;
   border-width: 1px;
   border-style: solid;
+}
+
+.candidate-popup-boxpointer.hkrime-popup.hkrime-vertical .candidate-popup-content {
+  max-width: 280px;
 }
 
 .candidate-popup-boxpointer.hkrime-popup .candidate-popup-text {
@@ -51,6 +56,11 @@
 
 .candidate-popup-boxpointer.hkrime-popup .candidate-label {
   font-size: 1.0em;
+  max-width: 156px;
+}
+
+.candidate-popup-boxpointer.hkrime-popup.hkrime-vertical .candidate-label {
+  max-width: 238px;
 }
 
 .candidate-popup-boxpointer.hkrime-popup .candidate-page-button-box {

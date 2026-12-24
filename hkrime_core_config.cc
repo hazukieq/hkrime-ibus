@@ -1,10 +1,11 @@
-// Pure-TOML desktop configuration for hkrime-ibus (zero yaml-cpp dependency).
-// Reads ~/.config/ibus/hkrime/config.toml and state.toml via bundled toml.hpp.
+// Canonical TOML desktop configuration for ibus-hkrime
+// Strictly aligned with docs/peripheral-mode-spec.md (zero Rime legacy keys).
 #include "hkrime_core_config.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -37,10 +38,11 @@ const toml::table* GetSubTable(const toml::table& root, const char* key) {
   return root[key].as_table();
 }
 
-const toml::table* GetSchemaTable(const toml::table& root, const char* id) {
+const toml::table* GetSchemaOverrideTable(const toml::table& root, const char* id) {
   if (!id || !*id) return nullptr;
   const toml::table* schemas = GetSubTable(root, "schemas");
-  return schemas ? (*schemas)[id].as_table() : nullptr;
+  const toml::table* overrides = schemas ? (*schemas)["overrides"].as_table() : nullptr;
+  return overrides ? (*overrides)[id].as_table() : nullptr;
 }
 
 std::optional<bool> GetBool(const toml::table* tbl, const char* key) {
@@ -77,35 +79,50 @@ std::string EscapeTomlString(const char* s) {
   return out;
 }
 
+void SaveConfigTable() {
+  const std::string dir = std::string(g_get_user_config_dir()) + "/ibus/hkrime";
+  g_mkdir_with_parents(dir.c_str(), 0700);
+  g_config.insert_or_assign("version", int64_t{1});
+  std::ostringstream os;
+  os << g_config << "\n";
+  const std::string data = os.str();
+  const std::string file = ConfigPath("config.toml");
+  if (!g_file_set_contents_full(file.c_str(), data.data(),
+                                static_cast<gssize>(data.size()),
+                                G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr)) {
+    g_warning("Cannot save config.toml");
+  }
+}
+
 }  // namespace
 
 void hkrime_read_preferences(HkEngine* engine) {
   g_config = LoadToml("config.toml");
 
-  if (const toml::table* style = GetSubTable(g_config, "style")) {
-    if (auto v = GetString(style, "color_scheme")) {
+  if (const toml::table* per = GetSubTable(g_config, "peripheral")) {
+    if (auto v = GetString(per, "color_scheme")) {
       hkrime_set_style("color_scheme", v->c_str());
     }
-    if (auto v = GetBool(style, "horizontal")) {
+    if (auto v = GetString(per, "color_mode")) {
+      hkrime_set_style("color_mode", v->c_str());
+    }
+    if (auto v = GetBool(per, "horizontal")) {
       hkrime_set_style("horizontal", *v ? "true" : "false");
     }
-    if (auto v = GetBool(style, "inline_preedit")) {
+    if (auto v = GetBool(per, "inline_preedit")) {
       hkrime_set_style("inline_preedit", *v ? "true" : "false");
     }
-    if (auto v = GetBool(style, "show_comment")) {
-      hkrime_set_style("show_comment", *v ? "true" : "false");
-    }
-    if (auto v = GetString(style, "preedit_style")) {
+    if (auto v = GetString(per, "preedit_style")) {
       hkrime_set_style("preedit_style", v->c_str());
     }
-    if (auto v = GetString(style, "cursor_type")) {
-      hkrime_set_style("cursor_type", v->c_str());
+    if (auto v = GetString(per, "comment_mode")) {
+      hkrime_set_style("comment_mode", v->c_str());
     }
+    const int64_t page = GetInt(per, "page_size").value_or(5);
+    g_hkrime_page_size = (page >= 3 && page <= 9) ? static_cast<guint>(page) : 5;
+  } else {
+    g_hkrime_page_size = 5;
   }
-
-  const toml::table* menu = GetSubTable(g_config, "menu");
-  const int64_t page = GetInt(menu, "page_size").value_or(5);
-  g_hkrime_page_size = (page >= 3 && page <= 9) ? static_cast<guint>(page) : 5;
 
   std::vector<std::string> installed;
   std::vector<std::string> native_installed;
@@ -124,8 +141,8 @@ void hkrime_read_preferences(HkEngine* engine) {
   }
 
   g_enabled.clear();
-  if (menu) {
-    if (const toml::array* list = (*menu)["schemas"].as_array()) {
+  if (const toml::table* schemas = GetSubTable(g_config, "schemas")) {
+    if (const toml::array* list = (*schemas)["enabled"].as_array()) {
       for (const auto& elem : *list) {
         auto sid = elem.value<std::string>();
         if (!sid || sid->empty()) continue;
@@ -141,7 +158,7 @@ void hkrime_read_preferences(HkEngine* engine) {
   }
 
   const toml::table state = LoadToml("state.toml");
-  std::string active = GetString(&state, "previously_selected_schema").value_or("");
+  std::string active = GetString(&state, "active_schema").value_or("");
   if (!hkrime_schema_enabled(active.c_str())) {
     active.clear();
     for (const auto& cand : g_enabled) {
@@ -172,16 +189,16 @@ const char* hkrime_enabled_schema_id(guint index) {
 void hkrime_apply_preferences(HkSession* session, const char* id) {
   if (!session) return;
   const bool sentence = hk_session_supports_sentences(session);
-  const toml::table* hk = GetSubTable(g_config, "hkrime");
-  const toml::table* per_schema = GetSchemaTable(g_config, id);
+  const toml::table* inp = GetSubTable(g_config, "input");
+  const toml::table* per_schema = GetSchemaOverrideTable(g_config, id);
 
-  const bool global_grammar = GetBool(hk, "grammar").value_or(true);
+  const bool global_grammar = GetBool(inp, "grammar").value_or(true);
   const bool grammar = GetBool(per_schema, "grammar").value_or(global_grammar);
-  const bool neural_lm = GetBool(hk, "neural_lm").value_or(true);
-  const bool traditional = GetBool(hk, "traditional").value_or(false);
-  const bool emoji = GetBool(hk, "emoji").value_or(true);
-  const bool kaomoji = GetBool(hk, "ywz").value_or(true);
-  const bool custom_phrase = GetBool(hk, "custom_phrase").value_or(true);
+  const bool neural_lm = GetBool(inp, "neural_lm").value_or(true);
+  const bool traditional = GetBool(inp, "traditional").value_or(false);
+  const bool emoji = GetBool(inp, "emoji").value_or(true);
+  const bool kaomoji = GetBool(inp, "kaomoji").value_or(true);
+  const bool custom_phrase = GetBool(inp, "custom_phrase").value_or(true);
 
   const uint32_t mask = HK_FLAG_GRAMMAR | HK_FLAG_NEURAL_LM | HK_FLAG_NEURAL_MANDARIN |
                         HK_FLAG_NEURAL_LEARNING | HK_FLAG_PERSONAL_CORPUS |
@@ -200,17 +217,16 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   }
   hk_session_set_flags(session, mask, flags);
 
-  // Sync optional fuzzy phonology & common typo correction rules (parity with Android).
   if (sentence) {
     std::string fuzzy;
     auto add_rule = [&](const char* r) {
       if (!fuzzy.empty()) fuzzy.push_back(';');
       fuzzy.append(r);
     };
-    if (GetBool(hk, "fuzzy_mn").value_or(false)) add_rule("@m=n");
-    if (GetBool(hk, "fuzzy_pt").value_or(false)) add_rule("@p=t");
-    if (GetBool(hk, "fuzzy_nng").value_or(false)) add_rule("@n=ng");
-    if (GetBool(hk, "typo_corrections").value_or(false)) {
+    if (GetBool(inp, "fuzzy_mn").value_or(false)) add_rule("@m=n");
+    if (GetBool(inp, "fuzzy_pt").value_or(false)) add_rule("@p=t");
+    if (GetBool(inp, "fuzzy_nng").value_or(false)) add_rule("@n=ng");
+    if (GetBool(inp, "typo_corrections").value_or(false)) {
       add_rule("@gn>ng");
       add_rule("@na>an");
       add_rule("@ma>am");
@@ -224,22 +240,78 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   if (!sentence && per_schema) {
     const int64_t len = GetInt(per_schema, "max_code_length").value_or(-1);
     const int auto_sel = OptionalTriState(GetBool(per_schema, "auto_select"));
-    auto comp = GetBool(per_schema, "completion");
-    if (!comp.has_value()) comp = GetBool(per_schema, "enable_completion");
-    hk_session_set_table_options(session, static_cast<int>(len), auto_sel,
-                                 OptionalTriState(comp));
+    const int comp = OptionalTriState(GetBool(per_schema, "completion"));
+    hk_session_set_table_options(session, static_cast<int>(len), auto_sel, comp);
   }
 }
 
 void hkrime_remember_schema(const char* id) {
   if (!id || !*id) return;
   g_strlcpy(g_hkrime_default_schema, id, sizeof(g_hkrime_default_schema));
+  const std::string dir = std::string(g_get_user_config_dir()) + "/ibus/hkrime";
+  g_mkdir_with_parents(dir.c_str(), 0700);
   const std::string file = ConfigPath("state.toml");
   const std::string data =
-      "previously_selected_schema = \"" + EscapeTomlString(id) + "\"\n";
+      "active_schema = \"" + EscapeTomlString(id) + "\"\n";
   if (!g_file_set_contents_full(file.c_str(), data.data(),
                                 static_cast<gssize>(data.size()),
                                 G_FILE_SET_CONTENTS_CONSISTENT, 0600, nullptr)) {
     g_warning("Cannot save state.toml");
   }
+}
+
+void hkrime_save_peripheral_pref(const char* key, const char* value) {
+  if (!key || !*key || !value) return;
+  if (!g_config["peripheral"].is_table()) {
+    g_config.insert_or_assign("peripheral", toml::table{});
+  }
+  toml::table* per = g_config["peripheral"].as_table();
+  if (!per) return;
+  if (!strcmp(key, "horizontal") || !strcmp(key, "inline_preedit")) {
+    const bool b = (!strcmp(value, "true") || !strcmp(value, "1"));
+    per->insert_or_assign(key, b);
+  } else if (!strcmp(key, "page_size")) {
+    const int64_t p = std::clamp<int64_t>(g_ascii_strtoll(value, nullptr, 10), 3, 9);
+    per->insert_or_assign(key, p);
+    g_hkrime_page_size = static_cast<guint>(p);
+  } else {
+    per->insert_or_assign(key, std::string(value));
+  }
+  hkrime_set_style(key, value);
+  SaveConfigTable();
+}
+
+void hkrime_save_input_bool(const char* key, gboolean value) {
+  if (!key || !*key) return;
+  if (!g_config["input"].is_table()) {
+    g_config.insert_or_assign("input", toml::table{});
+  }
+  if (toml::table* inp = g_config["input"].as_table()) {
+    inp->insert_or_assign(key, value ? true : false);
+  }
+  SaveConfigTable();
+}
+
+void hkrime_set_schema_enabled(const char* id, gboolean enabled) {
+  if (!id || !*id) return;
+  const std::string sid(id);
+  auto it = std::find(g_enabled.begin(), g_enabled.end(), sid);
+  if (enabled) {
+    if (it == g_enabled.end()) g_enabled.push_back(sid);
+  } else {
+    if (it != g_enabled.end() && g_enabled.size() > 1) {
+      g_enabled.erase(it);
+    } else {
+      return;
+    }
+  }
+  if (!g_config["schemas"].is_table()) {
+    g_config.insert_or_assign("schemas", toml::table{});
+  }
+  if (toml::table* schemas = g_config["schemas"].as_table()) {
+    toml::array arr;
+    for (const auto& s : g_enabled) arr.push_back(s);
+    schemas->insert_or_assign("enabled", std::move(arr));
+  }
+  SaveConfigTable();
 }

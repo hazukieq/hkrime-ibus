@@ -2,6 +2,7 @@
 """Native GNOME (GTK4 + Libadwaita) preferences & onboarding dialog for hkrime-ibus."""
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -37,14 +38,14 @@ BUILTIN_SCHEMA_PATHS = [
 PUBLIC_MODELS = [
     {
         "filename": "hakka.klm",
-        "title": "高峰客语",
+        "title": "客语文法模型",
         "size": "1.2 MB",
         "url": f"{RELEASE_BASE_URL}/hakka.klm",
         "sha256": "d68d88f5ef47d7b680efdb3dc445bd359e6479aa9610433a45a42cf5e5d2dc5a",
     },
     {
         "filename": "zh-hans.klm",
-        "title": "通用中文",
+        "title": "通用汉语文法模型",
         "size": "14 MB",
         "url": f"{RELEASE_BASE_URL}/zh-hans.klm",
         "sha256": "d5705a8f8efa41733f75ec4a61ee76331ca634150ff01ff5c3c5892a2b84ffbf",
@@ -52,18 +53,48 @@ PUBLIC_MODELS = [
 ]
 
 
-def user_rime_dir() -> Path:
+def user_config_dir() -> Path:
     cfg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(cfg) if cfg else Path.home() / ".config"
     return base / "ibus" / "hkrime"
 
 
 def config_toml_path() -> Path:
-    return user_rime_dir() / "config.toml"
+    return user_config_dir() / "config.toml"
 
 
 def state_toml_path() -> Path:
-    return user_rime_dir() / "state.toml"
+    return user_config_dir() / "state.toml"
+
+
+def discover_user_themes() -> list[tuple[str, str]]:
+    """Scan ~/.config/ibus/hkrime/themes/*.json (+ theme.json) for custom themes."""
+    found: dict[str, str] = {}
+    root = user_config_dir()
+    files: list[Path] = []
+    main_json = root / "theme.json"
+    if main_json.is_file():
+        files.append(main_json)
+    themes_dir = root / "themes"
+    if themes_dir.is_dir():
+        files.extend(sorted(p for p in themes_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"))
+    for p in files:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                continue
+            schemes = doc.get("schemes")
+            if isinstance(schemes, dict):
+                for sid, sobj in schemes.items():
+                    if isinstance(sobj, dict) and isinstance(sid, str) and sid:
+                        found[sid] = str(sobj.get("name") or sid)
+            if "id" in doc or "palette" in doc or "canvas" in doc:
+                sid = str(doc.get("id") or p.stem).strip()
+                if sid:
+                    found[sid] = str(doc.get("name") or sid)
+        except Exception:
+            continue
+    return list(found.items())
 
 
 def find_builtin_schema_bundle() -> Path | None:
@@ -154,9 +185,9 @@ def write_toml_file(path: Path, doc: dict) -> None:
 def load_page_size(default: int = 5) -> int:
     try:
         doc = read_toml_file(config_toml_path())
-        menu = doc.get("menu")
-        if isinstance(menu, dict) and "page_size" in menu:
-            return max(3, min(9, int(menu["page_size"])))
+        per = doc.get("peripheral")
+        if isinstance(per, dict) and "page_size" in per:
+            return max(3, min(9, int(per["page_size"])))
     except Exception:
         pass
     return default
@@ -164,13 +195,13 @@ def load_page_size(default: int = 5) -> int:
 
 def schema_entries() -> list[dict]:
     doc = read_toml_file(config_toml_path())
-    menu = doc.get("menu") if isinstance(doc.get("menu"), dict) else {}
-    entries = menu.get("schemas")
+    schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
+    entries = schemas.get("enabled")
     if entries is None:
         # Default to all desktop-usable installed TOML schemas (native preferred)
         native: list[str] = []
         usable: list[str] = []
-        for path in discover_schema_paths(user_rime_dir() / "schemas"):
+        for path in discover_schema_paths(user_config_dir() / "schemas"):
             _, _, sid, kind, level, _ = schema_info(path)
             if not kind or level == "unsupported":
                 continue
@@ -179,26 +210,31 @@ def schema_entries() -> list[dict]:
                 native.append(sid)
         return [{"schema": sid} for sid in (native or usable)]
     if not isinstance(entries, list) or not all(isinstance(sid, str) and sid for sid in entries):
-        raise ValueError("无法读取 [menu].schemas，请检查 config.toml")
+        raise ValueError("无法读取 [schemas].enabled，请检查 config.toml")
     return [{"schema": sid} for sid in entries]
 
 
 def save_defaults(page_size: int | None, changes: dict[str, bool]) -> None:
     path = config_toml_path()
     doc = read_toml_file(path)
-    menu = doc.get("menu")
-    if not isinstance(menu, dict):
-        menu = {}
-        doc["menu"] = menu
+    doc["version"] = 1
     if changes:
+        schemas = doc.get("schemas")
+        if not isinstance(schemas, dict):
+            schemas = {}
+            doc["schemas"] = schemas
         entries = [entry["schema"] for entry in schema_entries() if changes.get(entry["schema"], True)]
         existing = set(entries)
         entries.extend(key for key, enabled in changes.items() if enabled and key not in existing)
         if not entries:
             raise ValueError("至少保留一个输入方案")
-        menu["schemas"] = entries
+        schemas["enabled"] = entries
     if page_size is not None:
-        menu["page_size"] = max(3, min(9, int(page_size)))
+        per = doc.get("peripheral")
+        if not isinstance(per, dict):
+            per = {}
+            doc["peripheral"] = per
+        per["page_size"] = max(3, min(9, int(page_size)))
     write_toml_file(path, doc)
 
 
@@ -212,57 +248,56 @@ def load_patch() -> dict:
         print(f"ibus-setup-hkrime: failed reading {path}: {exc}", file=sys.stderr)
         return {}
     flat: dict = {}
-    style = doc.get("style")
-    if isinstance(style, dict):
-        for k, v in style.items():
+    per = doc.get("peripheral")
+    if isinstance(per, dict):
+        for k, v in per.items():
             if not isinstance(v, dict):
-                flat[f"style/{k}"] = v
-    hk = doc.get("hkrime")
-    if isinstance(hk, dict):
-        for k, v in hk.items():
+                flat[f"peripheral/{k}"] = v
+    inp = doc.get("input")
+    if isinstance(inp, dict):
+        for k, v in inp.items():
             if not isinstance(v, dict):
-                flat[f"hkrime/{k}"] = v
+                flat[f"input/{k}"] = v
     schemas = doc.get("schemas")
-    if isinstance(schemas, dict):
-        for sid, sec in schemas.items():
+    overrides = schemas.get("overrides") if isinstance(schemas, dict) else None
+    if isinstance(overrides, dict):
+        for sid, sec in overrides.items():
             if not isinstance(sec, dict):
                 continue
-            for k in ("grammar", "neural_mandarin"):
-                if k in sec:
-                    flat[f"hkrime/schemas/{sid}/{k}"] = sec[k]
+            for k, v in sec.items():
+                if k not in ("auto_select", "completion", "max_code_length") and not isinstance(v, dict):
+                    flat[f"schemas/overrides/{sid}/{k}"] = v
     return flat
 
 
 def save_patch(patch: dict) -> None:
     path = config_toml_path()
     doc = read_toml_file(path)
-    style = doc.get("style") if isinstance(doc.get("style"), dict) else {}
-    hk = doc.get("hkrime") if isinstance(doc.get("hkrime"), dict) else {}
+    doc["version"] = 1
+    per = doc.get("peripheral") if isinstance(doc.get("peripheral"), dict) else {}
+    inp = doc.get("input") if isinstance(doc.get("input"), dict) else {}
     schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
-
-    # Clear color_scheme if user reverted to system theme
-    if "style/color_scheme" not in patch:
-        style.pop("color_scheme", None)
+    overrides = schemas.get("overrides") if isinstance(schemas.get("overrides"), dict) else {}
 
     for key, value in sorted(patch.items()):
-        if key.startswith("style/"):
-            style[key[len("style/"):]] = value
-        elif key.startswith("hkrime/schemas/"):
+        if key.startswith("peripheral/"):
+            per[key[len("peripheral/"):]] = value
+        elif key.startswith("schemas/overrides/"):
             parts = key.split("/", 3)
             if len(parts) == 4:
                 _, _, sid, opt = parts
-                sec = schemas.get(sid) if isinstance(schemas.get(sid), dict) else {}
+                sec = overrides.get(sid) if isinstance(overrides.get(sid), dict) else {}
                 sec[opt] = value
-                schemas[sid] = sec
-        elif key.startswith("hkrime/"):
-            hk[key[len("hkrime/"):]] = value
+                overrides[sid] = sec
+        elif key.startswith("input/"):
+            inp[key[len("input/"):]] = value
 
-    if style:
-        doc["style"] = style
-    else:
-        doc.pop("style", None)
-    if hk:
-        doc["hkrime"] = hk
+    if per:
+        doc["peripheral"] = per
+    if inp:
+        doc["input"] = inp
+    if overrides:
+        schemas["overrides"] = overrides
     if schemas:
         doc["schemas"] = schemas
     write_toml_file(path, doc)
@@ -428,7 +463,7 @@ def get_gnome_extension_state() -> str:
 
 
 PREEDIT_STYLES = [("composition", "输入编码"), ("preview", "首选词")]
-CURSOR_TYPES = [("insert", "插入位置"), ("select", "选区开头")]
+COMMENT_MODES = [("auto", "自动"), ("off", "关闭"), ("show", "始终")]
 COLOR_MODES = [("auto", "自动"), ("light", "浅色"), ("dark", "深色")]
 
 # Theme ID, display name, background and selection color.
@@ -602,8 +637,10 @@ RESOURCE_BADGES = {
     "stroke": ("画", "amber"),
     "wubi86": ("五", "mint"),
     "hakka.klm": ("客", "mint"),
-    "hkrime_bilingual_lm.bin": ("双", "purple"),
-    "zh-hans.klm": ("中", "coral"),
+    "zh-hans.klm": ("汉", "coral"),
+    "hakka_nlm.bin": ("客", "purple"),
+    "zh-hans_tlm.bin": ("汉", "azure"),
+    "hkhw.bin": ("写", "amber"),
 }
 
 
@@ -741,7 +778,8 @@ TABLE_DEFAULTS = {
 def table_settings(key, source):
     doc = read_toml_file(config_toml_path())
     schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
-    override = schemas.get(key) if isinstance(schemas.get(key), dict) else {}
+    overrides = schemas.get("overrides") if isinstance(schemas.get("overrides"), dict) else {}
+    override = overrides.get(key) if isinstance(overrides.get(key), dict) else {}
     table_sec = source.get("table") if isinstance(source.get("table"), dict) else {}
     result = {}
     for name, default in TABLE_DEFAULTS.items():
@@ -763,12 +801,15 @@ def table_settings(key, source):
 def save_table_settings(key, changes):
     path = config_toml_path()
     doc = read_toml_file(path)
+    doc["version"] = 1
     schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
-    sec = schemas.get(key) if isinstance(schemas.get(key), dict) else {}
+    overrides = schemas.get("overrides") if isinstance(schemas.get("overrides"), dict) else {}
+    sec = overrides.get(key) if isinstance(overrides.get(key), dict) else {}
     for name, value in changes.items():
         toml_field = "completion" if name == "enable_completion" else name
         sec[toml_field] = value
-    schemas[key] = sec
+    overrides[key] = sec
+    schemas["overrides"] = overrides
     doc["schemas"] = schemas
     write_toml_file(path, doc)
 
@@ -791,8 +832,13 @@ def schema_request(identifier=None):
 
 
 def model_info(path: Path) -> tuple[str, str, str]:
-    titles = {model["filename"]: model["title"] + "语法模型" for model in PUBLIC_MODELS}
-    titles["hkrime_bilingual_lm.bin"] = "双语神经模型"
+    titles = {
+        "hakka.klm": "客语文法模型",
+        "zh-hans.klm": "通用汉语文法模型",
+        "hakka_nlm.bin": "客语神经模型",
+        "zh-hans_tlm.bin": "通用汉语神经模型",
+        "hkhw.bin": "手写识别模型",
+    }
     size = GLib.format_size_full(path.stat().st_size, GLib.FormatSizeFlags.IEC_UNITS)
     return titles.get(path.name, path.name), size, path.name
 
@@ -1054,9 +1100,8 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _refresh_preview(self) -> None:
         inline = self._inline.get_active()
-        horizontal = read_bool(self._patch, "style/horizontal", True)
-        composition = read_str(self._patch, "style/preedit_style", "preview") == "composition"
-        insert = read_str(self._patch, "style/cursor_type", "select") == "insert"
+        horizontal = read_bool(self._patch, "peripheral/horizontal", True)
+        composition = read_str(self._patch, "peripheral/preedit_style", "composition") == "composition"
         demo = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if horizontal else Gtk.Orientation.HORIZONTAL,
                        spacing=1 if horizontal else 25, valign=Gtk.Align.CENTER)
         demo.add_css_class("live-demo")
@@ -1068,15 +1113,15 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         line = Gtk.Box(spacing=2)
         line.add_css_class("verse")
         line.set_halign(Gtk.Align.START)
-        traditional = read_bool(self._patch, "hkrime/traditional", False)
+        traditional = read_bool(self._patch, "input/traditional", False)
         line.append(Gtk.Label(label="山間的" if traditional else "山间的"))
         caret = Gtk.Box(valign=Gtk.Align.CENTER)
         caret.add_css_class("caret")
         words = "雲運韻允暈芸勻孕蘊隕" if traditional else "云运韵允晕芸匀孕蕴陨"
         word = Gtk.Label(label="yun" if composition else words[0], visible=inline)
         word.add_css_class("inline-text")
-        line.append(word if insert else caret)
-        line.append(caret if insert else word)
+        line.append(word)
+        line.append(caret)
         text.append(line)
         demo.append(text)
 
@@ -1162,7 +1207,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         for spec in PUBLIC_MODELS:
             hakka = spec["filename"] == "hakka.klm"
             row, button = self._resource_row(
-                models, spec["title"], "客" if hakka else "中", "mint" if hakka else "coral")
+                models, spec["title"], "客" if hakka else "汉", "mint" if hakka else "coral")
             button.set_tooltip_text(f"{spec['filename']} · 下载后校验 SHA-256 并重启 IBus")
             button.connect("clicked", self._on_download_single_model, spec)
             self._model_widgets[spec["filename"]] = (row, button)
@@ -1196,7 +1241,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                 self._progress_bar.set_fraction(max(0.0, min(1.0, fraction)))
 
     def _refresh_onboarding_status(self) -> None:
-        rime_dir = user_rime_dir()
+        rime_dir = user_config_dir()
         installed = [resource_ready(find_schema_path(rime_dir / "schemas", name))
                      for name in ("hakka", "rime_ice")]
         self._schemas_ready = all(installed)
@@ -1258,7 +1303,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             try:
                 bundle = find_builtin_schema_bundle()
                 if bundle is None:
-                    tmp_bundle = user_rime_dir() / ".tmp-builtin-schemas.tar.xz"
+                    tmp_bundle = user_config_dir() / ".tmp-builtin-schemas.tar.xz"
                     url = f"{RELEASE_BASE_URL}/{BUILTIN_SCHEMA_BUNDLE_NAME}"
 
                     def on_prog(done: int, total: int) -> None:
@@ -1275,7 +1320,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                     bundle = tmp_bundle
 
                 GLib.idle_add(self._set_onboarding_busy, True, "正在解压方案、词典与繁简/联想资源…", 0.9)
-                extract_schema_bundle(bundle, user_rime_dir())
+                extract_schema_bundle(bundle, user_config_dir())
                 subprocess.Popen(["ibus", "restart"])
                 GLib.idle_add(self._finish_task, True, "方案已安装，正在重启 IBus")
             except Exception as exc:
@@ -1294,7 +1339,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
     def _on_download_all_models(self, _btn: Gtk.Button) -> None:
         if self._busy:
             return
-        rime_dir = user_rime_dir()
+        rime_dir = user_config_dir()
         missing = [m for m in PUBLIC_MODELS if not resource_ready(rime_dir / "models" / m["filename"])]
         self._download_models(missing if missing else list(PUBLIC_MODELS))
 
@@ -1306,7 +1351,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                 total_count = len(specs)
                 for idx, m in enumerate(specs, start=1):
                     fname = m["filename"]
-                    dest = user_rime_dir() / "models" / fname
+                    dest = user_config_dir() / "models" / fname
 
                     def on_prog(done: int, total: int, name=m["title"], i=idx) -> None:
                         frac = ((i - 1) + done / total) / total_count if total > 0 else None
@@ -1378,9 +1423,9 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         def choose(button):
             active = button.get_active()
             sample.set_label("山間雲起時" if active else "山间云起时")
-            self._set_key("hkrime/traditional", active)
+            self._set_key("input/traditional", active)
 
-        initial = read_bool(self._patch, "hkrime/traditional", False)
+        initial = read_bool(self._patch, "input/traditional", False)
         (traditional if initial else simplified).set_active(True)
         sample.set_label("山間雲起時" if initial else "山间云起时")
         traditional.connect("toggled", choose)
@@ -1389,7 +1434,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         page.add(group)
         features = [
             ("Emoji 联想", "emoji", "☺", "amber", "😊  🎉", "在候选中显示匹配的表情符号"),
-            ("颜文字联想", "ywz", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
+            ("颜文字联想", "kaomoji", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
             ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.tsv", "按自定义编码输入固定短语"),
         ]
         for title, key, symbol, color, example, hint in features:
@@ -1402,7 +1447,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             if key == "emoji":
                 demo.add_css_class("emoji")
             row.add_suffix(demo)
-            key = "hkrime/" + key
+            key = "input/" + key
             switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=read_bool(self._patch, key, True))
             switch.connect("notify::active", lambda sw, _p, k=key: self._set_key(k, sw.get_active()))
             row.add_suffix(switch)
@@ -1427,7 +1472,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             inventory.append(button)
             self._counts.append((button, count))
             inventory.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        folder = Gtk.Button(hexpand=True, tooltip_text=str(user_rime_dir()))
+        folder = Gtk.Button(hexpand=True, tooltip_text=str(user_config_dir()))
         folder.add_css_class("flat")
         folder.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="配置目录"))
         folder.connect("clicked", self._on_open_dir)
@@ -1471,7 +1516,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._schema_support.clear()
         try:
             self._enabled = {entry["schema"] for entry in schema_entries()}
-            self._previous = str(read_toml_file(state_toml_path()).get("previously_selected_schema") or "")
+            self._previous = str(read_toml_file(state_toml_path()).get("active_schema") or "")
         except (OSError, ValueError, AttributeError, tomllib.TOMLDecodeError) as exc:
             self._enabled, self._previous = set(), ""
             self._schema_group.set_description(f"无法读取配置：{exc}")
@@ -1546,7 +1591,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         _, version, _, kind, level, note = next(item for item in self._schemas if item[2] == key)
         unsupported = level == "unsupported"
         try:
-            doc = read_schema_doc(find_schema_path(user_rime_dir() / "schemas", key))
+            doc = read_schema_doc(find_schema_path(user_config_dir() / "schemas", key))
             options = table_settings(key, doc) if (kind == "码表" and not unsupported) else {}
         except (OSError, KeyError, AttributeError, TypeError, ValueError, tomllib.TOMLDecodeError) as exc:
             self.add_toast(Adw.Toast.new(f"无法读取方案：{exc}"))
@@ -1612,8 +1657,8 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         elif kind in ("音码", "双拼") and not unsupported:
             group = Adw.PreferencesGroup(title="整句预测")
             page.add(group)
-            prefix = f"hkrime/schemas/{key}/"
-            legacy = read_bool(self._patch, "hkrime/grammar", True)
+            prefix = f"schemas/overrides/{key}/"
+            legacy = read_bool(self._patch, "input/grammar", True)
             grammar = Adw.SwitchRow(title="整句语法模型", subtitle="使用跨词语法优化整句候选",
                                     active=read_bool(self._patch, prefix + "grammar", legacy))
             grammar.connect("notify::active", lambda sw, _: self._set_key(prefix + "grammar", sw.get_active()))
@@ -1780,8 +1825,10 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
         layout = Adw.PreferencesGroup(title="候选排列")
         page.add(layout)
-        choice(layout, "排列方向", "☷", "azure", "style/horizontal",
-               [(True, "横排"), (False, "竖排")], read_bool(self._patch, "style/horizontal", True))
+        choice(layout, "排列方向", "☷", "azure", "peripheral/horizontal",
+               [(True, "横排"), (False, "竖排")], read_bool(self._patch, "peripheral/horizontal", True))
+        choice(layout, "候选拼音提示", "注", "amber", "peripheral/comment_mode",
+               COMMENT_MODES, read_str(self._patch, "peripheral/comment_mode", "auto"))
         size = Adw.SpinRow.new_with_range(3, 9, 1)
         size.set_title("每页候选词")
         size.add_prefix(badge("＃", "mint"))
@@ -1792,17 +1839,14 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         edit = Adw.PreferencesGroup(title="行内预编辑")
         page.add(edit)
         self._inline = Adw.SwitchRow(title="在输入框中预览",
-                                     active=read_bool(self._patch, "style/inline_preedit", True))
+                                     active=read_bool(self._patch, "peripheral/inline_preedit", True))
         self._inline.add_prefix(badge("文", "purple"))
         self._inline.connect("notify::active", lambda row, _: self._set_key(
-            "style/inline_preedit", row.get_active()))
+            "peripheral/inline_preedit", row.get_active()))
         edit.add(self._inline)
-        style = choice(edit, "预览内容", "字", "coral", "style/preedit_style", PREEDIT_STYLES,
-                       read_str(self._patch, "style/preedit_style", "preview"))
-        cursor = choice(edit, "光标位置", "Ⅰ", "amber", "style/cursor_type", CURSOR_TYPES,
-                        read_str(self._patch, "style/cursor_type", "select"))
-        for row in (style, cursor):
-            self._inline.bind_property("active", row, "visible", GObject.BindingFlags.SYNC_CREATE)
+        style = choice(edit, "预览内容", "字", "coral", "peripheral/preedit_style", PREEDIT_STYLES,
+                       read_str(self._patch, "peripheral/preedit_style", "composition"))
+        self._inline.bind_property("active", style, "visible", GObject.BindingFlags.SYNC_CREATE)
         return page
 
     def _resource_popover(self, title: str, entries: list[tuple[str, str, str]]) -> Gtk.Popover:
@@ -1856,7 +1900,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self.add_toast(Adw.Toast.new("已复制资源标识"))
 
     def _refresh_general_info(self) -> None:
-        rime_dir = user_rime_dir()
+        rime_dir = user_config_dir()
         self._schemas = [schema_info(path) for path in discover_schema_paths(rime_dir / "schemas")]
         self._populate_schemas()
         schemas = [item[:3] for item in self._schemas]
@@ -1870,10 +1914,10 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
     def _build_theme_page(self) -> Adw.PreferencesPage:
         page = Adw.PreferencesPage(title="主题", icon_name="preferences-desktop-appearance-symbolic")
         settings = self._theme_settings
-        self._mode = settings.get_string("color-mode") if settings else "auto"
-        current = (settings.get_string("theme-id") if settings else
-                   read_str(self._patch, "style/color_scheme", "default"))
-        self._theme_id = current if current in {t[0] for t in HKRIME_THEMES} else "system"
+        self._mode = read_str(self._patch, "peripheral/color_mode",
+                              settings.get_string("color-mode") if settings else "auto")
+        self._theme_id = read_str(self._patch, "peripheral/color_scheme",
+                                  settings.get_string("theme-id") if settings else "default")
 
         header = Adw.PreferencesGroup()
         page.add(header)
@@ -1893,16 +1937,52 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         appearance = Adw.PreferencesGroup()
         appearance.add(self._mode_row)
         page.add(appearance)
-        palette = Adw.PreferencesGroup(title="候选窗配色")
+        palette = Adw.PreferencesGroup(title="候选窗配色", description="支持 themes/*.json 自定义主题实时热载入")
         page.add(palette)
+        hdr_btns = Gtk.Box(spacing=6)
+        open_themes = Gtk.Button(label="主题目录")
+        open_themes.add_css_class("flat")
+        open_themes.connect("clicked", self._on_open_themes_dir)
+        hdr_btns.append(open_themes)
         self._extension_link = Gtk.Button(label="前往引导启用扩展")
         self._extension_link.add_css_class("flat")
         self._extension_link.connect("clicked", lambda _: self._nav.select_row(self._page_rows["resources"]))
-        palette.set_header_suffix(self._extension_link)
-        grid = Gtk.Grid(column_homogeneous=True, row_spacing=10, column_spacing=12)
-        palette.add(grid)
+        hdr_btns.append(self._extension_link)
+        palette.set_header_suffix(hdr_btns)
+        self._theme_grid = Gtk.Grid(column_homogeneous=True, row_spacing=10, column_spacing=12)
+        palette.add(self._theme_grid)
+        self._populate_theme_grid()
+        self._watch_themes_dir()
+        return page
+
+    def _on_open_themes_dir(self, _btn: Gtk.Button) -> None:
+        tdir = user_config_dir() / "themes"
+        tdir.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(tdir)])
+
+    def _watch_themes_dir(self) -> None:
+        tdir = user_config_dir() / "themes"
+        try:
+            tdir.mkdir(parents=True, exist_ok=True)
+            gfile = Gio.File.new_for_path(str(tdir))
+            self._theme_monitor = gfile.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self._theme_monitor.connect("changed", lambda *_: GLib.idle_add(self._populate_theme_grid))
+        except Exception:
+            self._theme_monitor = None
+
+    def _populate_theme_grid(self) -> bool:
+        grid = getattr(self, "_theme_grid", None)
+        if grid is None:
+            return False
+        while (child := grid.get_first_child()) is not None:
+            grid.remove(child)
+        items: list[tuple[str, str, bool]] = [(k, n, False) for k, n, *_ in HKRIME_THEMES]
+        builtin_ids = {k for k, _, _ in items}
+        for cid, cname in discover_user_themes():
+            if cid not in builtin_ids:
+                items.append((cid, f"{cname} (自定义)", True))
         first = None
-        for index, (key, name, *_colors) in enumerate(HKRIME_THEMES):
+        for index, (key, name, is_custom) in enumerate(items):
             button = Gtk.ToggleButton(group=first)
             button.update_property([Gtk.AccessibleProperty.LABEL], [name])
             button.add_css_class("theme-card")
@@ -1911,24 +1991,31 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
                               margin_top=10, margin_bottom=8, margin_start=7, margin_end=7)
             tile = sample_menu("云运韵", numbered=False)
-            tile.add_css_class("sw-" + key)
+            tile.add_css_class("sw-" + ("default" if is_custom else key))
             tile.set_halign(Gtk.Align.CENTER)
             content.append(tile)
             caption = Gtk.Overlay()
-            caption.set_child(Gtk.Label(label=name))
+            caption.set_child(Gtk.Label(label=name, ellipsize=Pango.EllipsizeMode.END))
             caption.add_overlay(Gtk.Image(icon_name="object-select-symbolic", halign=Gtk.Align.END))
             content.append(caption)
             button.set_child(content)
             button.set_active(key == self._theme_id)
             button.connect("toggled", self._on_theme_toggled, key)
             grid.attach(button, index % 3, index // 3, 1, 1)
-        return page
+        return False
 
     def _on_color_mode_changed(self, mode: str) -> None:
+        self._mode = mode
         if self._theme_settings is not None:
-            self._mode = mode
             self._theme_settings.set_string("color-mode", mode)
-            self._refresh_palette()
+        self._refresh_palette()
+        saved = load_patch()
+        saved["peripheral/color_mode"] = mode
+        self._patch["peripheral/color_mode"] = mode
+        try:
+            save_patch(saved)
+        except Exception as exc:
+            self.add_toast(Adw.Toast.new(f"写入配置失败：{exc}"))
 
     def _on_theme_toggled(self, radio: Gtk.ToggleButton, theme_id: str) -> None:
         if not radio.get_active():
@@ -1940,14 +2027,9 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
         self._theme_id = theme_id
         self._refresh_palette()
-        # Theme changes are immediate. Keep pending input settings in memory.
         saved = load_patch()
-        if theme_id == "system":
-            saved.pop("style/color_scheme", None)
-            self._patch.pop("style/color_scheme", None)
-        else:
-            saved["style/color_scheme"] = theme_id
-            self._patch["style/color_scheme"] = theme_id
+        saved["peripheral/color_scheme"] = theme_id
+        self._patch["peripheral/color_scheme"] = theme_id
         try:
             save_patch(saved)
         except Exception as exc:
@@ -1956,7 +2038,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 
     def _set_key(self, key: str, value: object) -> None:
         self._patch[key] = value
-        if key.startswith("style/") or key == "hkrime/traditional":
+        if key.startswith("peripheral/") or key == "input/traditional":
             self._refresh_preview()
         self._set_dirty(True)
 
@@ -1967,7 +2049,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._set_dirty(True)
 
     def _on_open_dir(self, _btn: Gtk.Button) -> None:
-        rime_dir = user_rime_dir()
+        rime_dir = user_config_dir()
         rime_dir.mkdir(parents=True, exist_ok=True)
         subprocess.Popen(["xdg-open", str(rime_dir)])
 
@@ -1990,7 +2072,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                 self._populate_schemas()
                 if detail in self._schema_rows:
                     self._show_detail(detail)
-            if "style/horizontal" in self._patch:
+            if "peripheral/horizontal" in self._patch:
                 disable_ibus_tweaker_orientation_lock()
             subprocess.Popen(["ibus", "restart"])
             self._set_dirty(False)

@@ -32,10 +32,12 @@ export default class HkrimeThemeExtension extends Extension {
         this._popup = this._manager?._candidatePopup;
         this._installPositionStabilizer();
         this._installPanelBrand();
+        this._installToolWindowAutoFocus();
         this._apply();
     }
 
     disable() {
+        this._removeToolWindowAutoFocus();
         this._removePanelBrand();
         this._removePositionStabilizer();
         if (this._signals) {
@@ -291,12 +293,49 @@ export default class HkrimeThemeExtension extends Extension {
         }
     }
 
+    _installToolWindowAutoFocus() {
+        const TOOL_IDS = new Set([
+            'im.hkrime.Symbols',
+            'im.hkrime.Clipboard',
+            'im.hkrime.Handwriting',
+            'im.hkrime.Setup',
+            'ibus-setup-hkrime',
+        ]);
+        this._winCreatedId = global.display.connect('window-created', (_display, win) => {
+            try {
+                const appId = win.get_gtk_application_id?.() || '';
+                const wmClass = win.get_wm_class?.() || '';
+                if (!TOOL_IDS.has(appId) && !TOOL_IDS.has(wmClass))
+                    return;
+                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    try {
+                        Main.activateWindow(win);
+                    } catch (_) {}
+                    return GLib.SOURCE_REMOVE;
+                });
+            } catch (_) {}
+        });
+    }
+
+    _removeToolWindowAutoFocus() {
+        if (this._winCreatedId) {
+            global.display.disconnect(this._winCreatedId);
+            this._winCreatedId = 0;
+        }
+    }
+
     _clearClasses() {
         const popup = this._popup;
         if (popup && this._appliedClasses) {
             for (const cls of this._appliedClasses) {
                 popup.remove_style_class_name(cls);
             }
+        }
+        if (popup?.bin?.child) {
+            popup.bin.child.set_style(null);
+        }
+        if (popup?._preeditText) {
+            popup._preeditText.set_style(null);
         }
         this._appliedClasses = [];
         this._setPageButtonsHidden(false);
@@ -337,6 +376,49 @@ export default class HkrimeThemeExtension extends Extension {
         return `${themeId}-${isDark ? 'dark' : 'light'}`;
     }
 
+    _loadUserThemePalette(themeId, isDark) {
+        const cfgDir = GLib.build_filenamev([GLib.get_user_config_dir(), 'ibus', 'hkrime']);
+        const candidates = [
+            GLib.build_filenamev([cfgDir, 'themes', `${themeId}.json`]),
+            GLib.build_filenamev([cfgDir, 'theme.json']),
+        ];
+        const parseHex = raw => {
+            if (typeof raw !== 'string') return null;
+            let s = raw.trim().replace(/^#/, '').replace(/^0x/i, '');
+            if (s.length === 8) s = s.slice(2);
+            if (!/^[0-9a-fA-F]{6}$/.test(s)) return null;
+            return `#${s.toLowerCase()}`;
+        };
+        const lum = hex => {
+            const n = parseInt(hex.slice(1), 16);
+            return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255.0;
+        };
+        for (const path of candidates) {
+            try {
+                const file = Gio.File.new_for_path(path);
+                if (!file.query_exists(null)) continue;
+                const [ok, bytes] = file.load_contents(null);
+                if (!ok) continue;
+                const doc = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+                let obj = null;
+                if (doc?.schemes && doc.schemes[themeId]) obj = doc.schemes[themeId];
+                else if (doc?.id === themeId || path.endsWith(`/${themeId}.json`)) obj = doc;
+                if (!obj) continue;
+                const pal = obj.palette || obj;
+                const bg = parseHex(pal.bar) || parseHex(pal.canvas) || '#f6f7fa';
+                const border = parseHex(pal.border) || '#d8dce3';
+                const text = parseHex(pal.ink) || '#141519';
+                const muted = parseHex(pal.secondaryInk) || '#727680';
+                const accent = parseHex(pal.accent) || '#007aff';
+                if (isDark && lum(bg) >= 0.4) {
+                    return {bg: '#20262c', border: '#3a4450', text: '#f5f5f7', muted: '#98989d', accent};
+                }
+                return {bg, border, text, muted, accent};
+            } catch (_) {}
+        }
+        return null;
+    }
+
     _apply() {
         this._clearClasses();
         const popup = this._popup;
@@ -345,15 +427,41 @@ export default class HkrimeThemeExtension extends Extension {
         }
 
         const themeId = this._settings.get_string('theme-id');
-        if (!VALID_THEMES.has(themeId)) {
+        const colorMode = this._settings.get_string('color-mode');
+        let isDark = false;
+        if (colorMode === 'dark') {
+            isDark = true;
+        } else if (colorMode === 'auto') {
+            const scheme = this._ifaceSettings?.get_string('color-scheme') ?? 'default';
+            isDark = scheme === 'prefer-dark';
+        }
+
+        if (VALID_THEMES.has(themeId)) {
+            const variant = this._resolveVariant(themeId, colorMode);
+            const classes = ['hkrime-popup', `hkrime-theme-${variant}`];
+            for (const cls of classes) {
+                popup.add_style_class_name(cls);
+            }
+            this._appliedClasses = classes;
+            this._setPageButtonsHidden(true);
             return;
         }
 
-        const colorMode = this._settings.get_string('color-mode');
-        const variant = this._resolveVariant(themeId, colorMode);
-        const classes = ['hkrime-popup', `hkrime-theme-${variant}`];
+        const custom = this._loadUserThemePalette(themeId, isDark);
+        if (!custom) {
+            return;
+        }
+        const classes = ['hkrime-popup', `hkrime-theme-${isDark ? 'dark-dark' : 'default-light'}`];
         for (const cls of classes) {
             popup.add_style_class_name(cls);
+        }
+        if (popup.bin?.child) {
+            popup.bin.child.set_style(
+                `background-color: ${custom.bg}; border-color: ${custom.border}; color: ${custom.text};`
+            );
+        }
+        if (popup._preeditText) {
+            popup._preeditText.set_style(`color: ${custom.muted}; border-bottom-color: ${custom.border};`);
         }
         this._appliedClasses = classes;
         this._setPageButtonsHidden(true);

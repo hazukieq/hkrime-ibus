@@ -3,19 +3,15 @@
 
 #include <ibus.h>
 
-// colors
-#define HKRIME_COLOR_LIGHT  0xd4d4d4
-#define HKRIME_COLOR_DARK   0x606060
-#define HKRIME_COLOR_BLACK  0x000000
-
 enum PreeditStyle {
   PREEDIT_STYLE_COMPOSITION,
   PREEDIT_STYLE_PREVIEW,
 };
 
-enum CursorType {
-  CURSOR_TYPE_INSERT,
-  CURSOR_TYPE_SELECT,
+enum CommentMode {
+  COMMENT_MODE_AUTO = 0,
+  COMMENT_MODE_OFF = 1,
+  COMMENT_MODE_SHOW = 2,
 };
 
 struct ColorSchemeDefinition {
@@ -26,10 +22,11 @@ struct ColorSchemeDefinition {
 
 struct IBusHkrimeSettings {
   gboolean embed_preedit_text;
-  gboolean show_comment;
+  gint comment_mode;
   gint preedit_style;
-  gint cursor_type;
   gint lookup_table_orientation;
+  char color_scheme_id[128];
+  char color_mode[16];
   struct ColorSchemeDefinition* color_scheme;
 };
 

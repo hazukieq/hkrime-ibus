@@ -8,6 +8,7 @@
 #define IBUS_HKRIME_SETUP_PATH "@ibus_hkrime_setup_path@"
 #define IBUS_HKRIME_HANDWRITING_PATH "@ibus_hkrime_handwriting_path@"
 #define IBUS_HKRIME_SYMBOLS_PATH "@ibus_hkrime_symbols_path@"
+#define IBUS_HKRIME_CLIPBOARD_PATH "@ibus_hkrime_clipboard_path@"
 #define IBUS_HKRIME_SYMBOLS_DIR "@ibus_hkrime_symbols_dir@"
 
 #endif  // HKRIME_CONFIG_H_
