@@ -1,0 +1,10 @@
+build
+build-core
+build-hkrime
+build-static
+data
+lib
+package
+*~
+.*.swp
+__pycache__/

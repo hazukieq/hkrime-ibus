@@ -1,0 +1,13 @@
+#ifndef HKRIME_CONFIG_H_
+#define HKRIME_CONFIG_H_
+
+#define IBUS_HKRIME_VERSION "@ibus_hkrime_version@"
+
+#define IBUS_HKRIME_ICONS_DIR "@ibus_hkrime_icons_dir@"
+#define IBUS_HKRIME_SHARED_DATA_DIR "@HKRIME_DATA_DIR@"
+#define IBUS_HKRIME_SETUP_PATH "@ibus_hkrime_setup_path@"
+#define IBUS_HKRIME_HANDWRITING_PATH "@ibus_hkrime_handwriting_path@"
+#define IBUS_HKRIME_SYMBOLS_PATH "@ibus_hkrime_symbols_path@"
+#define IBUS_HKRIME_SYMBOLS_DIR "@ibus_hkrime_symbols_dir@"
+
+#endif  // HKRIME_CONFIG_H_

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=HKRIME Handwriting
+Name[zh_CN]=HKRIME 手写输入
+Comment=Handwriting input pad for HKRIME
+Comment[zh_CN]=HKRIME 手写输入板
+Exec=/usr/lib/ibus-hkrime/ibus-handwriting-hkrime
+Icon=hkrime
+Terminal=false
+Type=Application
+Categories=Utility;
+StartupWMClass=im.hkrime.Handwriting
+StartupNotify=false
+NoDisplay=true

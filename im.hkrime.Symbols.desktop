@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=HKRIME Symbols & Emoji
+Name[zh_CN]=HKRIME 符号与表情
+Comment=Symbol and emoji picker for HKRIME
+Comment[zh_CN]=HKRIME 符号与表情面板
+Exec=/usr/lib/ibus-hkrime/ibus-symbols-hkrime
+Icon=hkrime
+Terminal=false
+Type=Application
+Categories=Utility;
+StartupWMClass=im.hkrime.Symbols
+StartupNotify=false
+NoDisplay=true
