@@ -770,7 +770,7 @@ export default class HkrimeThemeExtension extends Extension {
             'im.hkrime.Clipboard',
             'im.hkrime.Handwriting',
             'im.hkrime.Setup',
-            'ibus-setup-hkrime',
+            'hkrime-setup',
         ]);
         this._winCreatedId = global.display.connect('window-created', (_display, win) => {
             try {

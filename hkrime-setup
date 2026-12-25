@@ -245,7 +245,7 @@ def load_patch() -> dict:
     try:
         doc = read_toml_file(path)
     except Exception as exc:
-        print(f"ibus-setup-hkrime: failed reading {path}: {exc}", file=sys.stderr)
+        print(f"hkrime-setup: failed reading {path}: {exc}", file=sys.stderr)
         return {}
     flat: dict = {}
     per = doc.get("peripheral")
@@ -348,7 +348,7 @@ def open_theme_settings() -> Gio.Settings | None:
             return None
         return Gio.Settings.new_full(schema, None, None)
     except Exception as exc:
-        print(f"ibus-setup-hkrime: failed opening theme schema: {exc}", file=sys.stderr)
+        print(f"hkrime-setup: failed opening theme schema: {exc}", file=sys.stderr)
         return None
 
 
@@ -860,7 +860,7 @@ def banner(svg: bytes, *, fit=Gtk.ContentFit.COVER) -> tuple[Gtk.Overlay, Gtk.Bo
         art.set_content_fit(fit)
         panel.add_overlay(art)
     except GLib.Error as exc:
-        print(f"ibus-setup-hkrime: SVG unavailable: {exc}", file=sys.stderr)
+        print(f"hkrime-setup: SVG unavailable: {exc}", file=sys.stderr)
     body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9,
                    halign=Gtk.Align.START, valign=Gtk.Align.CENTER, margin_start=22)
     panel.set_child(Gtk.Box(height_request=126))
@@ -2097,7 +2097,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
 class RimeSetupApp(Adw.Application):
     def __init__(self) -> None:
         super().__init__(
-            application_id="im.hkrime.IBusHkrimeSetup",
+            application_id="im.hkrime.Setup",
             flags=Gio.ApplicationFlags.FLAGS_NONE,
         )
 

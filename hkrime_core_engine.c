@@ -1665,7 +1665,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
   if (!strcmp(method, "QueueCommit")) {
     const char* text = NULL;
     g_variant_get(params, "(&s)", &text);
-    // QueueCommit is called by standalone GTK4 tool windows (e.g. ibus-symbols-hkrime)
+    // QueueCommit is called by standalone GTK4 tool windows (e.g. hkrime-symbols)
     // which hold Wayland focus while clicked; always queue for flush on target focus_in
     // so we never accidentally commit back into the tool's own search entry.
     if (text && *text) {

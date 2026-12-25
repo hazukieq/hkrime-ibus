@@ -22,7 +22,7 @@ def check(root, temp):
     os.environ.update(XDG_CONFIG_HOME=temp, GSETTINGS_BACKEND="memory", GTK_A11Y="none")
     schemas = root / "gnome-extension/hkrime-theme@hazukieq/schemas"
     subprocess.run(["glib-compile-schemas", "--targetdir", temp, schemas], check=True)
-    loader = SourceFileLoader("setup", str(root / "ibus-setup-hkrime"))
+    loader = SourceFileLoader("setup", str(root / "hkrime-setup"))
     setup = module_from_spec(spec_from_loader(loader.name, loader))
     with patch.object(sys, "dont_write_bytecode", True):
         loader.exec_module(setup)

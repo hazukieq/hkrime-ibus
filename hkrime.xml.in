@@ -21,7 +21,7 @@
 			<description>HKRIME Input Method Engine</description>
 			<rank>0</rank>
 			<symbol>客</symbol>
-			<setup>@CMAKE_INSTALL_FULL_LIBEXECDIR@/hkrime-ibus/ibus-setup-hkrime</setup>
+			<setup>@CMAKE_INSTALL_FULL_LIBEXECDIR@/hkrime-ibus/hkrime-setup</setup>
 		</engine>
 	</engines>
 </component>

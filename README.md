@@ -29,7 +29,7 @@ gnome-extensions enable hkrime-theme@hazukieq   # 可选：启用 GNOME 候选�
 ibus restart
 ```
 
-打开 **hkrime 首选项**（`ibus-setup-hkrime`）→ **引导**，一键部署内置方案并按需下载公开语法模型，然后在系统输入源中添加 **HKRIME** 即可使用（快捷键 `Ctrl + Shift + /` 切换方案）。
+打开 **hkrime 首选项**（`hkrime-setup`）→ **引导**，一键部署内置方案并按需下载公开语法模型，然后在系统输入源中添加 **HKRIME** 即可使用（快捷键 `Ctrl + Shift + /` 切换方案）。
 
 > 用户数据与日志位于 `~/.config/ibus/hkrime/`。
 

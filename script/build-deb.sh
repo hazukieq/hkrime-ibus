@@ -37,12 +37,12 @@ tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" "${BUNDLE_ITEMS[@]}"
 # Stage runtime files only
 install -Dm 755 "${ROOT_DIR}/build-core/ibus-engine-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-engine-hkrime"
 strip --strip-unneeded "${STAGE}/usr/libexec/hkrime-ibus/ibus-engine-hkrime"
-install -Dm 755 "${ROOT_DIR}/ibus-setup-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-setup-hkrime"
-install -Dm 755 "${ROOT_DIR}/ibus-handwriting-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-handwriting-hkrime"
-install -Dm 755 "${ROOT_DIR}/ibus-symbols-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-symbols-hkrime"
-install -Dm 755 "${ROOT_DIR}/ibus-clipboard-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-clipboard-hkrime"
+install -Dm 755 "${ROOT_DIR}/hkrime-setup" "${STAGE}/usr/libexec/hkrime-ibus/hkrime-setup"
+install -Dm 755 "${ROOT_DIR}/hkrime-handwriting" "${STAGE}/usr/libexec/hkrime-ibus/hkrime-handwriting"
+install -Dm 755 "${ROOT_DIR}/hkrime-symbols" "${STAGE}/usr/libexec/hkrime-ibus/hkrime-symbols"
+install -Dm 755 "${ROOT_DIR}/hkrime-clipboard" "${STAGE}/usr/libexec/hkrime-ibus/hkrime-clipboard"
 install -Dm 644 "${ROOT_DIR}/build-core/hkrime.xml" "${STAGE}/usr/share/ibus/component/hkrime.xml"
-install -Dm 644 "${ROOT_DIR}/ibus-setup-hkrime.desktop" "${STAGE}/usr/share/applications/ibus-setup-hkrime.desktop"
+install -Dm 644 "${ROOT_DIR}/im.hkrime.Setup.desktop" "${STAGE}/usr/share/applications/im.hkrime.Setup.desktop"
 install -Dm 644 "${ROOT_DIR}/im.hkrime.Handwriting.desktop" "${STAGE}/usr/share/applications/im.hkrime.Handwriting.desktop"
 install -Dm 644 "${ROOT_DIR}/im.hkrime.Symbols.desktop" "${STAGE}/usr/share/applications/im.hkrime.Symbols.desktop"
 install -Dm 644 "${ROOT_DIR}/im.hkrime.Clipboard.desktop" "${STAGE}/usr/share/applications/im.hkrime.Clipboard.desktop"
@@ -83,7 +83,7 @@ Description: Linux IBus desktop frontend for hkrime
  Powered by the zero-dependency C++17 hkrime-core engine (native TOML schemas,
  TSV/mmap .hkdict dictionaries, .hkudb user dictionary, KenLM & INT8 GRU neural
  sentence rescoring), bundled with built-in Hakka & Rime Ice schemas, a native
- GTK4/Libadwaita preferences dialog (ibus-setup-hkrime), and a GNOME Shell
+ GTK4/Libadwaita preferences dialog (hkrime-setup), and a GNOME Shell
  candidate popup theme extension.
 EOF
 
