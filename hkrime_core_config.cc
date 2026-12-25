@@ -17,8 +17,32 @@ namespace {
 std::vector<std::string> g_enabled;
 toml::table g_config;
 
+static std::string g_resolved_user_dir;
+
+extern "C" const char* hkrime_user_data_dir(void) {
+  if (!g_resolved_user_dir.empty()) return g_resolved_user_dir.c_str();
+  const std::string cfg_root = g_get_user_config_dir();
+  const std::string ptr_file = cfg_root + "/ibus/hkrime-dir.conf";
+  gchar* contents = nullptr;
+  gsize len = 0;
+  if (g_file_get_contents(ptr_file.c_str(), &contents, &len, nullptr) && contents) {
+    std::string custom(contents, len);
+    g_free(contents);
+    while (!custom.empty() &&
+           (custom.back() == '\n' || custom.back() == '\r' || custom.back() == ' ')) {
+      custom.pop_back();
+    }
+    if (!custom.empty() && custom[0] == '/') {
+      g_resolved_user_dir = custom;
+      return g_resolved_user_dir.c_str();
+    }
+  }
+  g_resolved_user_dir = cfg_root + "/ibus/hkrime";
+  return g_resolved_user_dir.c_str();
+}
+
 std::string ConfigPath(const char* name) {
-  return std::string(g_get_user_config_dir()) + "/ibus/hkrime/" + name;
+  return std::string(hkrime_user_data_dir()) + "/" + name;
 }
 
 toml::table LoadToml(const char* name) {
@@ -80,7 +104,7 @@ std::string EscapeTomlString(const char* s) {
 }
 
 void SaveConfigTable() {
-  const std::string dir = std::string(g_get_user_config_dir()) + "/ibus/hkrime";
+  const std::string dir = hkrime_user_data_dir();
   g_mkdir_with_parents(dir.c_str(), 0700);
   g_config.insert_or_assign("version", int64_t{1});
   std::ostringstream os;
@@ -118,10 +142,26 @@ void hkrime_read_preferences(HkEngine* engine) {
     if (auto v = GetString(per, "comment_mode")) {
       hkrime_set_style("comment_mode", v->c_str());
     }
+    if (auto v = GetBool(per, "quick_menu")) {
+      hkrime_set_style("quick_menu", *v ? "true" : "false");
+    }
     const int64_t page = GetInt(per, "page_size").value_or(5);
     g_hkrime_page_size = (page >= 3 && page <= 9) ? static_cast<guint>(page) : 5;
   } else {
     g_hkrime_page_size = 5;
+  }
+  if (const toml::table* inp = GetSubTable(g_config, "input")) {
+    if (auto v = GetBool(inp, "quick_menu")) {
+      hkrime_set_style("quick_menu", *v ? "true" : "false");
+    }
+  }
+  if (const toml::table* syn = GetSubTable(g_config, "sync")) {
+    if (auto v = GetString(syn, "dir")) {
+      hkrime_set_style("sync_dir", v->c_str());
+    }
+    if (auto v = GetString(syn, "device_id")) {
+      hkrime_set_style("device_id", v->c_str());
+    }
   }
 
   std::vector<std::string> installed;
@@ -250,7 +290,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
 void hkrime_remember_schema(const char* id) {
   if (!id || !*id) return;
   g_strlcpy(g_hkrime_default_schema, id, sizeof(g_hkrime_default_schema));
-  const std::string dir = std::string(g_get_user_config_dir()) + "/ibus/hkrime";
+  const std::string dir = hkrime_user_data_dir();
   g_mkdir_with_parents(dir.c_str(), 0700);
   const std::string file = ConfigPath("state.toml");
   const std::string data =

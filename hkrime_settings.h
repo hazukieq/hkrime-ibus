@@ -22,11 +22,14 @@ struct ColorSchemeDefinition {
 
 struct IBusHkrimeSettings {
   gboolean embed_preedit_text;
+  gboolean quick_menu;
   gint comment_mode;
   gint preedit_style;
   gint lookup_table_orientation;
   char color_scheme_id[128];
   char color_mode[16];
+  char sync_dir[512];
+  char device_id[128];
   struct ColorSchemeDefinition* color_scheme;
 };
 

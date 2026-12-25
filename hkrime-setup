@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,7 @@ EXT_UUID = "hkrime-theme@hazukieq"
 EXT_SCHEMA_ID = "org.gnome.shell.extensions.hkrime-theme"
 
 MODEL_RELEASE_BASE_URL = "https://github.com/hazukieq/hkrime-model/releases/latest/download"
+SCHEMA_RELEASE_BASE_URL = "https://github.com/hazukieq/hkrime-builtin-schemas/releases/latest/download"
 
 BUILTIN_SCHEMA_BUNDLE_NAME = "hkrime-builtin-schemas.tar.xz"
 BUILTIN_SCHEMA_PATHS = [
@@ -66,10 +68,28 @@ PUBLIC_MODELS = [
 ]
 
 
-def user_config_dir() -> Path:
+def default_user_config_dir() -> Path:
     cfg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(cfg) if cfg else Path.home() / ".config"
     return base / "ibus" / "hkrime"
+
+
+def user_dir_pointer_path() -> Path:
+    cfg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(cfg) if cfg else Path.home() / ".config"
+    return base / "ibus" / "hkrime-dir.conf"
+
+
+def user_config_dir() -> Path:
+    ptr = user_dir_pointer_path()
+    try:
+        if ptr.is_file():
+            raw = ptr.read_text(encoding="utf-8").strip()
+            if raw.startswith("/"):
+                return Path(raw)
+    except OSError:
+        pass
+    return default_user_config_dir()
 
 
 def config_toml_path() -> Path:
@@ -271,6 +291,11 @@ def load_patch() -> dict:
         for k, v in inp.items():
             if not isinstance(v, dict):
                 flat[f"input/{k}"] = v
+    syn = doc.get("sync")
+    if isinstance(syn, dict):
+        for k, v in syn.items():
+            if not isinstance(v, dict):
+                flat[f"sync/{k}"] = v
     schemas = doc.get("schemas")
     overrides = schemas.get("overrides") if isinstance(schemas, dict) else None
     if isinstance(overrides, dict):
@@ -289,6 +314,7 @@ def save_patch(patch: dict) -> None:
     doc["version"] = 1
     per = doc.get("peripheral") if isinstance(doc.get("peripheral"), dict) else {}
     inp = doc.get("input") if isinstance(doc.get("input"), dict) else {}
+    syn = doc.get("sync") if isinstance(doc.get("sync"), dict) else {}
     schemas = doc.get("schemas") if isinstance(doc.get("schemas"), dict) else {}
     overrides = schemas.get("overrides") if isinstance(schemas.get("overrides"), dict) else {}
 
@@ -304,11 +330,15 @@ def save_patch(patch: dict) -> None:
                 overrides[sid] = sec
         elif key.startswith("input/"):
             inp[key[len("input/"):]] = value
+        elif key.startswith("sync/"):
+            syn[key[len("sync/"):]] = value
 
     if per:
         doc["peripheral"] = per
     if inp:
         doc["input"] = inp
+    if syn:
+        doc["sync"] = syn
     if overrides:
         schemas["overrides"] = overrides
     if schemas:
@@ -894,6 +924,7 @@ PREFERENCES_CSS = b"""
 .hk-settings .tile.popup { background: #1385f7; }
 .hk-settings .tile.colors { background: #a356de; }
 .hk-settings .tile.resources { background: #22ad76; }
+.hk-settings .tile.about { background: #4f7cff; }
 .hk-settings .boxed-list { border-radius: 12px; }
 .hk-settings .sample-menu {
     padding: 5px; border-radius: 11px;
@@ -995,6 +1026,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._schema_changes = {}
         self._table_changes = {}
         self._detail_key = None
+        self._detail_parent = "schemes"
         self._schema_retry = 0
         self._schema_pending = False
         self._active_schema = ""
@@ -1003,6 +1035,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._onboarding_page = self._build_onboarding_page()
         self._candidate_page = self._build_candidate_page()
         self._theme_page = self._build_theme_page()
+        self._about_page = self._build_about_page()
         self._build_layout()
         self._refresh_preview()
         self._refresh_palette()
@@ -1063,6 +1096,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             ("popup", self._candidate_page),
             ("colors", self._theme_page),
             ("resources", self._onboarding_page),
+            ("about", self._about_page),
         ]
         self._page_rows = {}
         for key, page in pages:
@@ -1323,7 +1357,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                 bundle = find_builtin_schema_bundle()
                 if bundle is None:
                     tmp_bundle = user_config_dir() / ".tmp-builtin-schemas.tar.xz"
-                    url = f"{RELEASE_BASE_URL}/{BUILTIN_SCHEMA_BUNDLE_NAME}"
+                    url = f"{SCHEMA_RELEASE_BASE_URL}/{BUILTIN_SCHEMA_BUNDLE_NAME}"
 
                     def on_prog(done: int, total: int) -> None:
                         frac = (done / total) if total > 0 else None
@@ -1456,6 +1490,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             ("颜文字联想", "kaomoji", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
             ("中英混输", "english_mix", "En", "mint", "WiFi / GitHub", "在候选中附带英文单词（关闭后仅保留中文）"),
             ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.tsv", "按自定义编码输入固定短语"),
+            ("快捷菜单", "quick_menu", "单", "purple", "Ctrl+Alt+/ · F4", "开启或关闭悬浮快捷设置菜单热键"),
         ]
         for title, key, symbol, color, example, hint in features:
             row = Adw.ActionRow(title=title)
@@ -1497,7 +1532,178 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         folder.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic", label="配置目录"))
         folder.connect("clicked", self._on_open_dir)
         inventory.append(folder)
+
+        sync_grp = Adw.PreferencesGroup(
+            title="目录与跨设备同步",
+            description="支持更换用户配置目录，或指向网盘/Syncthing 共享文件夹按设备 ID 无损合并 .hkudb 与自定义短语",
+        )
+        page.add(sync_grp)
+        cur_udir = user_config_dir()
+        is_custom_dir = cur_udir != default_user_config_dir()
+        self._user_dir_row = Adw.ActionRow(
+            title="用户配置目录",
+            subtitle=f"{cur_udir}" + ("" if is_custom_dir else "（默认）"),
+            use_markup=False,
+        )
+        self._user_dir_row.add_prefix(badge("目", "azure"))
+        chg_dir_btn = Gtk.Button(label="更换目录", valign=Gtk.Align.CENTER)
+        chg_dir_btn.connect("clicked", self._on_choose_user_dir)
+        rst_dir_btn = Gtk.Button(label="恢复默认", valign=Gtk.Align.CENTER, sensitive=is_custom_dir)
+        rst_dir_btn.connect("clicked", self._on_reset_user_dir)
+        self._reset_user_dir_btn = rst_dir_btn
+        self._user_dir_row.add_suffix(chg_dir_btn)
+        self._user_dir_row.add_suffix(rst_dir_btn)
+        sync_grp.add(self._user_dir_row)
+
+        cur_sync = read_str(self._patch, "sync/dir", "")
+        self._sync_dir_row = Adw.ActionRow(
+            title="同步目录",
+            subtitle=cur_sync or "未设置（点击右侧选择同步文件夹）",
+            use_markup=False,
+        )
+        self._sync_dir_row.add_prefix(badge("同", "mint"))
+        choose_btn = Gtk.Button(label="选择目录", valign=Gtk.Align.CENTER)
+        choose_btn.connect("clicked", self._on_choose_sync_dir)
+        sync_btn = Gtk.Button(label="立即同步", valign=Gtk.Align.CENTER)
+        sync_btn.add_css_class("suggested-action")
+        sync_btn.connect("clicked", self._on_sync_now)
+        self._sync_now_btn = sync_btn
+        self._sync_dir_row.add_suffix(choose_btn)
+        self._sync_dir_row.add_suffix(sync_btn)
+        sync_grp.add(self._sync_dir_row)
         return page
+
+    def _apply_user_dir_change(self, new_dir: Path | None) -> None:
+        old_dir = user_config_dir()
+        ptr = user_dir_pointer_path()
+        target = new_dir if new_dir is not None else default_user_config_dir()
+        if target == old_dir:
+            return
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            # If target has no schemas yet, copy existing user data without overwriting existing files
+            if old_dir.is_dir() and not (target / "schemas").exists():
+                for name in ("schemas", "dicts", "conv", "assoc", "models", "userdb", "themes",
+                             "config.toml", "state.toml", "scoring_profile.toml"):
+                    src = old_dir / name
+                    dst = target / name
+                    if not src.exists() or dst.exists():
+                        continue
+                    if src.is_dir():
+                        shutil.copytree(src, dst, dirs_exist_ok=True)
+                    else:
+                        shutil.copy2(src, dst)
+            ptr.parent.mkdir(parents=True, exist_ok=True)
+            if new_dir is None or target == default_user_config_dir():
+                if ptr.exists():
+                    ptr.unlink()
+                is_custom = False
+            else:
+                ptr.write_text(str(target) + "\n", encoding="utf-8")
+                is_custom = True
+            self._user_dir_row.set_subtitle(f"{target}" + ("" if is_custom else "（默认）"))
+            self._reset_user_dir_btn.set_sensitive(is_custom)
+            subprocess.Popen(["ibus", "restart"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.add_toast(Adw.Toast.new("已切换配置目录，正在重启输入法…"))
+        except OSError as exc:
+            self.add_toast(Adw.Toast.new(f"切换目录失败：{exc}"))
+
+    def _on_choose_user_dir(self, _button) -> None:
+        dialog = Gtk.FileDialog(title="选择 HKRIME 用户配置目录")
+        cur = user_config_dir()
+        if cur.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(cur)))
+
+        def done(dlg, res):
+            try:
+                folder = dlg.select_folder_finish(res)
+            except GLib.Error:
+                return
+            path = folder.get_path() if folder else ""
+            if path:
+                self._apply_user_dir_change(Path(path))
+
+        dialog.select_folder(self, None, done)
+
+    def _on_reset_user_dir(self, _button) -> None:
+        self._apply_user_dir_change(None)
+
+    def _on_choose_sync_dir(self, _button) -> None:
+        dialog = Gtk.FileDialog(title="选择跨设备同步目录")
+        cur = read_str(self._patch, "sync/dir", "")
+        if cur and Path(cur).is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(cur))
+
+        def done(dlg, res):
+            try:
+                folder = dlg.select_folder_finish(res)
+            except GLib.Error:
+                return
+            path = folder.get_path() if folder else ""
+            if not path:
+                return
+            if Path(path).resolve() == user_config_dir().resolve():
+                self.add_toast(Adw.Toast.new("同步目录不能与配置目录相同，请选择独立的同步文件夹"))
+                return
+            dev = read_str(self._patch, "sync/device_id", "") or f"linux-{socket.gethostname()}"
+            doc = read_toml_file(config_toml_path())
+            doc["version"] = 1
+            syn = doc.get("sync") if isinstance(doc.get("sync"), dict) else {}
+            syn["dir"] = path
+            syn["device_id"] = dev
+            doc["sync"] = syn
+            write_toml_file(config_toml_path(), doc)
+            self._patch["sync/dir"] = path
+            self._patch["sync/device_id"] = dev
+            self._sync_dir_row.set_subtitle(path)
+            self.add_toast(Adw.Toast.new("已保存同步目录"))
+
+        dialog.select_folder(self, None, done)
+
+    def _on_sync_now(self, _button) -> None:
+        sdir = read_str(self._patch, "sync/dir", "")
+        if not sdir:
+            self.add_toast(Adw.Toast.new("请先选择同步目录"))
+            return
+        if Path(sdir).resolve() == user_config_dir().resolve():
+            self.add_toast(Adw.Toast.new("同步目录不能与配置目录相同，请重新选择"))
+            return
+        dev = read_str(self._patch, "sync/device_id", "") or f"linux-{socket.gethostname()}"
+        self._sync_now_btn.set_sensitive(False)
+
+        def worker():
+            try:
+                address = os.environ.get("IBUS_ADDRESS") or subprocess.check_output(
+                    ["ibus", "address"], text=True, timeout=2, stderr=subprocess.DEVNULL
+                ).strip()
+                bus = Gio.DBusConnection.new_for_address_sync(
+                    address,
+                    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                    | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+                    None, None,
+                )
+                try:
+                    res = bus.call_sync(
+                        "im.hkrime.Hkrime", "/im/hkrime/Hkrime/Schemas",
+                        "im.hkrime.Hkrime.Schemas", "SyncNow",
+                        GLib.Variant("(ss)", (sdir, dev)),
+                        GLib.VariantType.new("(b)"),
+                        Gio.DBusCallFlags.NO_AUTO_START, 15000, None,
+                    )
+                    (ok,) = res.unpack()
+                finally:
+                    bus.close_sync(None)
+                msg = "跨设备词库同步完成" if ok else "同步失败，请检查目录权限"
+            except Exception as exc:
+                msg = f"同步失败：{exc}"
+            GLib.idle_add(self._finish_sync_now, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_sync_now(self, msg: str) -> bool:
+        self._sync_now_btn.set_sensitive(True)
+        self.add_toast(Adw.Toast.new(msg))
+        return False
 
     def _build_schema_page(self):
         page = Adw.PreferencesPage(title="方案", icon_name="input-keyboard-symbolic")
@@ -1598,13 +1804,126 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         if not self._detail_key:
             return
         key, self._detail_key = self._detail_key, None
+        parent = getattr(self, "_detail_parent", "schemes")
+        self._detail_parent = "schemes"
         self._back.set_visible(False)
-        self._page_title.set_title("方案")
-        self._stack.set_visible_child_name("schemes")
+        self._page_title.set_title("关于" if parent == "about" else "方案")
+        self._stack.set_visible_child_name(parent)
         self._stack.remove(self._detail)
         self._detail = None
-        if key in self._schema_rows:
+        if parent == "schemes" and key in self._schema_rows:
             self._schema_widgets[list(self._schema_rows).index(key)].grab_focus()
+
+    def _open_uri(self, uri: str) -> None:
+        try:
+            Gio.AppInfo.launch_default_for_uri(uri, None)
+        except GLib.Error as exc:
+            self.add_toast(Adw.Toast.new(f"无法打开链接：{exc.message}"))
+
+    def _build_about_page(self) -> Adw.PreferencesPage:
+        page = Adw.PreferencesPage(title="关于", icon_name="help-about-symbolic")
+
+        hero_group = Adw.PreferencesGroup()
+        page.add(hero_group)
+        hero = Adw.ActionRow(
+            title="HKRIME 输入法",
+            subtitle="v1.6.1 · Linux IBus 桌面端 · hkrime-core 零依赖 C++17 引擎",
+        )
+        hero.add_prefix(Gtk.Image(icon_name="hkrime", pixel_size=42, valign=Gtk.Align.CENTER))
+        hero_group.add(hero)
+
+        doc_group = Adw.PreferencesGroup(title="帮助与文档")
+        page.add(doc_group)
+        wiki_row = Adw.ActionRow(
+            title="使用文档 / Wiki",
+            subtitle="快捷键速查、多方案共用词库、离线模型与常见问题排查",
+            activatable=True,
+        )
+        wiki_row.add_prefix(badge("书", "azure"))
+        wiki_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic", valign=Gtk.Align.CENTER))
+        wiki_row.connect("activated", lambda _: self._show_wiki_detail())
+        doc_group.add(wiki_row)
+
+        online_wiki = Adw.ActionRow(
+            title="在线 Wiki 完整版",
+            subtitle="https://github.com/hazukieq/hkrime/wiki",
+            activatable=True,
+        )
+        online_wiki.add_prefix(badge("网", "mint"))
+        online_wiki.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic", valign=Gtk.Align.CENTER))
+        online_wiki.connect("activated", lambda _: self._open_uri("https://github.com/hazukieq/hkrime/wiki"))
+        doc_group.add(online_wiki)
+
+        repo_group = Adw.PreferencesGroup(title="项目仓库与许可")
+        page.add(repo_group)
+        links = [
+            ("hkrime-ibus", "Linux IBus 桌面前端与 GNOME Shell 主题扩展", "https://github.com/hazukieq/hkrime-ibus"),
+            ("hkrime-builtin-schemas", "三端统一内置公开方案与词库（全部 8 套）", "https://github.com/hazukieq/hkrime-builtin-schemas"),
+            ("hkrime-model", "公开 KenLM / Transformer / 手写识别模型仓库", "https://github.com/hazukieq/hkrime-model"),
+            ("hkrime", "Android 客户端与项目文档主页", "https://github.com/hazukieq/hkrime"),
+        ]
+        for title, sub, url in links:
+            row = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
+            row.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic", valign=Gtk.Align.CENTER))
+            row.connect("activated", lambda _, u=url: self._open_uri(u))
+            repo_group.add(row)
+        lic = Adw.ActionRow(
+            title="开源许可与隐私声明",
+            subtitle="GPL-3.0 · 全部解码、词频学习与手写识别均在本地离线运行，零云端上报",
+        )
+        repo_group.add(lic)
+        return page
+
+    def _show_wiki_detail(self) -> None:
+        self._close_detail()
+        self._detail_parent = "about"
+        self._detail_key = "__wiki__"
+        page = self._detail = Adw.PreferencesPage()
+        self._stack.add_named(page, "detail")
+        self._page_title.set_title("使用文档 / Wiki")
+        self._back.set_tooltip_text("返回关于页")
+        self._back.set_visible(True)
+        self._stack.set_visible_child(page)
+        self._back.grab_focus()
+
+        sections = [
+            ("快捷键速查", [
+                ("中 / 英文切换", "单击 Shift 键即时切换中文输入与英文直出"),
+                ("快捷设置菜单", "Ctrl+Alt+/ 或 F4 打开四页签悬浮菜单（方案 / 开关 / 主题 / 说明），可在「常规」中关闭"),
+                ("候选翻页与选词", "横排：←→ 选词、↑↓ / - = / , . 翻页；竖排：↑↓ 选词、←→ / - = 翻页"),
+                ("独立工具面板", "手写板 Ctrl+Alt+; 或 Ctrl+Alt+H · 符号与表情 Ctrl+Alt+, · 剪切板历史 Ctrl+Alt+."),
+                ("顶栏托盘切换方案", "点击系统顶栏输入法图标 →「切换方案」可直接单选切换全部已启用方案"),
+            ]),
+            ("多方案共用词库", [
+                ("高峰客语 & 通用版", "hakka 与 hakka_general 共用同一份编译词典（hakka.hkdict）与用户词库（hakka.hkudb）"),
+                ("雾凇拼音 & 小鹤双拼", "rime_ice 与 double_pinyin_flypy 共用同一份编译词典（rime_ice.hkdict）与用户词库（rime_ice.hkudb）"),
+                ("内置全 8 套方案", "支持高峰客语、高峰客语·通用、雾凇拼音、小鹤双拼、五笔86、五笔画、部件拆字、雲龍國際音標"),
+            ]),
+            ("离线模型与隐私", [
+                ("公开模型源", "引导页一键从 hazukieq/hkrime-model 下载并校验 SHA-256（hakka.klm、zh-hans.klm、zh-hans_tlm.bin、hkhw.bin）"),
+                ("数据目录与备份", "用户配置与词库位于 ~/.config/ibus/hkrime/，换机只需备份 userdb/*.hkudb 与 config.toml"),
+            ]),
+            ("常见问题排查", [
+                ("偶发空格/按键滞后或连击", "若使用 2.4GHz 无线键盘，邻近 USB 3.0 线缆（如手机数据线）会产生射频干扰导致丢松键包，建议换用有线连接或 USB 2.0 延长线拉开距离"),
+                ("主题/页码样式未生效", "安装或更新 GNOME Shell 扩展 hkrime-theme@hazukieq 后，Wayland 下需重新登录一次桌面会话以加载最新样式"),
+            ]),
+        ]
+        for group_title, items in sections:
+            grp = Adw.PreferencesGroup(title=group_title)
+            page.add(grp)
+            for t, s in items:
+                grp.add(Adw.ActionRow(title=t, subtitle=s, use_markup=False))
+
+        ext_grp = Adw.PreferencesGroup()
+        page.add(ext_grp)
+        open_btn = Adw.ActionRow(
+            title="在浏览器中打开在线 Wiki",
+            subtitle="查看完整图文说明、词典格式规范与自定义主题教程",
+            activatable=True,
+        )
+        open_btn.add_suffix(Gtk.Image(icon_name="adw-external-link-symbolic", valign=Gtk.Align.CENTER))
+        open_btn.connect("activated", lambda _: self._open_uri("https://github.com/hazukieq/hkrime/wiki"))
+        ext_grp.add(open_btn)
 
     def _show_detail(self, key):
         name, select, toggle = self._schema_rows[key]

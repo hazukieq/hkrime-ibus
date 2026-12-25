@@ -9,6 +9,7 @@
 #include <glib/gstdio.h>
 #include <ibus.h>
 #include "hkrime/core_c_api.h"
+#include "hkrime_core_config.h"
 #include "hkrime_notification.h"
 #include "hkrime_engine.h"
 #include "hkrime_settings.h"
@@ -18,7 +19,7 @@ static HkHandwriting* g_hk_hw = NULL;
 static gchar* g_user_data_dir = NULL;
 
 static gchar* build_ibus_hkrime_user_data_dir(void) {
-  return g_build_filename(g_get_user_config_dir(), "ibus", "hkrime", NULL);
+  return g_strdup(hkrime_user_data_dir());
 }
 
 HkHandwriting* ibus_hkrime_get_handwriting(void) {

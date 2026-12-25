@@ -21,11 +21,14 @@ static struct ColorSchemeDefinition preset_color_schemes[] = {
 
 static struct IBusHkrimeSettings ibus_hkrime_settings_default = {
   .embed_preedit_text = TRUE,
+  .quick_menu = TRUE,
   .comment_mode = COMMENT_MODE_AUTO,
   .preedit_style = PREEDIT_STYLE_COMPOSITION,
   .lookup_table_orientation = IBUS_ORIENTATION_HORIZONTAL,
   .color_scheme_id = "default",
   .color_mode = "auto",
+  .sync_dir = "",
+  .device_id = "",
   .color_scheme = NULL,
 };
 
@@ -64,6 +67,9 @@ void hkrime_set_style(const char* key, const char* val) {
   } else if (!strcmp(key, "inline_preedit")) {
     g_ibus_hkrime_settings.embed_preedit_text =
         (!strcmp(val, "true") || !strcmp(val, "True") || !strcmp(val, "1"));
+  } else if (!strcmp(key, "quick_menu")) {
+    g_ibus_hkrime_settings.quick_menu =
+        (!strcmp(val, "true") || !strcmp(val, "True") || !strcmp(val, "1"));
   } else if (!strcmp(key, "comment_mode")) {
     if (!strcmp(val, "off"))
       g_ibus_hkrime_settings.comment_mode = COMMENT_MODE_OFF;
@@ -76,6 +82,10 @@ void hkrime_set_style(const char* key, const char* val) {
       g_ibus_hkrime_settings.preedit_style = PREEDIT_STYLE_PREVIEW;
     else
       g_ibus_hkrime_settings.preedit_style = PREEDIT_STYLE_COMPOSITION;
+  } else if (!strcmp(key, "sync_dir")) {
+    g_strlcpy(g_ibus_hkrime_settings.sync_dir, val, sizeof(g_ibus_hkrime_settings.sync_dir));
+  } else if (!strcmp(key, "device_id")) {
+    g_strlcpy(g_ibus_hkrime_settings.device_id, val, sizeof(g_ibus_hkrime_settings.device_id));
   }
 }
 

@@ -253,6 +253,9 @@ export default class HkrimeThemeExtension extends Extension {
             }
             const left = raw.slice(0, tab);
             const right = raw.slice(tab + 1).trim();
+            display.clutter_text.ellipsize = left.includes('[')
+                ? Pango.EllipsizeMode.END
+                : Pango.EllipsizeMode.START;
             display.text = left;
             display.visible = left.length > 0;
             badge.text = right;
