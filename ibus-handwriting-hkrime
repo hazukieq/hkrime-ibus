@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Native GTK4 + Libadwaita 1.x Desktop Handwriting Pad for ibus-hkrime.
+"""Native GTK4 + Libadwaita 1.x Desktop Handwriting Pad for hkrime-ibus.
 
 Classic Sogou / Microsoft IME Pad desktop split layout:
 - Left: square Mi-zi-ge writing canvas (strokes stay visible while you inspect

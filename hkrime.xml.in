@@ -3,25 +3,25 @@
 <component>
 	<name>im.hkrime.Hkrime</name>
 	<description>HKRIME Component</description>
-	<exec>@CMAKE_INSTALL_FULL_LIBEXECDIR@/ibus-hkrime/ibus-engine-hkrime --ibus</exec>
+	<exec>@CMAKE_INSTALL_FULL_LIBEXECDIR@/hkrime-ibus/ibus-engine-hkrime --ibus</exec>
 	<version>2.0</version>
 	<author>hazukieq</author>
 	<license>GPL</license>
 	<homepage>https://github.com/hazukieq/Hkrime</homepage>
-	<textdomain>ibus-hkrime</textdomain>
+	<textdomain>hkrime-ibus</textdomain>
 	<engines>
 		<engine>
 			<name>hkrime</name>
 			<language>zh</language>
 			<license>GPL</license>
 			<author>hazukieq</author>
-			<icon>@CMAKE_INSTALL_FULL_DATADIR@/ibus-hkrime/icons/hkrime.png</icon>
+			<icon>@CMAKE_INSTALL_FULL_DATADIR@/hkrime-ibus/icons/hkrime.png</icon>
 			<layout>default</layout>
 			<longname>HKRIME</longname>
 			<description>HKRIME Input Method Engine</description>
 			<rank>0</rank>
 			<symbol>客</symbol>
-			<setup>@CMAKE_INSTALL_FULL_LIBEXECDIR@/ibus-hkrime/ibus-setup-hkrime</setup>
+			<setup>@CMAKE_INSTALL_FULL_LIBEXECDIR@/hkrime-ibus/ibus-setup-hkrime</setup>
 		</engine>
 	</engines>
 </component>

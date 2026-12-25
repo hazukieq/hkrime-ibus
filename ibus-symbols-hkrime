@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Native GNOME (GTK4 + Libadwaita 1.x) Symbol & Emoji picker for ibus-hkrime.
+"""Native GNOME (GTK4 + Libadwaita 1.x) Symbol & Emoji picker for hkrime-ibus.
 
 Cross-DE (GNOME / KDE / Wayland / X11), aligned with Android SymbolRepository
 and Windows 11 / macOS modern grid UX.
@@ -28,7 +28,7 @@ BUS_NAME = "im.hkrime.Hkrime"
 OBJ_PATH = "/im/hkrime/Hkrime/Schemas"
 IFACE_NAME = "im.hkrime.Hkrime.Schemas"
 
-SYSTEM_SYMBOLS_DIR = Path("/usr/share/ibus-hkrime/symbols")
+SYSTEM_SYMBOLS_DIR = Path("/usr/share/hkrime-ibus/symbols")
 USER_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ibus" / "hkrime"
 USER_SYMBOLS_DIR = USER_CONFIG_DIR / "symbols"
 RECENT_FILE = USER_CONFIG_DIR / "recent_symbols.json"

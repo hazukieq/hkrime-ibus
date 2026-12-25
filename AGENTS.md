@@ -42,4 +42,4 @@ dbus-run-session -- bash -eu -c '
 Inspect the returned JSON actor state AND visually check `/tmp/hk_gs_popup.png` before reporting completion, then remove `/tmp/hk_gs_popup.png` and `/tmp/hk_gs_test.log`.
 
 ### 3. Build & Install Reminder
-Always install via `sudo -A cmake --install build` (canonical binary/setup path is `/usr/libexec/ibus-hkrime/`), not manual partial copies.
+Always install via `sudo -A cmake --install build` (canonical binary/setup path is `/usr/libexec/hkrime-ibus/`), not manual partial copies.

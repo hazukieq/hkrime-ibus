@@ -1,4 +1,4 @@
-// Canonical TOML desktop configuration for ibus-hkrime
+// Canonical TOML desktop configuration for hkrime-ibus
 // Strictly aligned with docs/peripheral-mode-spec.md (zero Rime legacy keys).
 #include "hkrime_core_config.h"
 

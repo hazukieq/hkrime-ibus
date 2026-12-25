@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(ibus-hkrime LANGUAGES C CXX)
+project(hkrime-ibus LANGUAGES C CXX)
 
 set(ibus_hkrime_version 2.0.0)
 
@@ -25,12 +25,12 @@ pkg_check_modules(IBus REQUIRED ibus-1.0)
 include_directories(${IBus_INCLUDE_DIRS})
 link_directories(${IBus_LIBRARY_DIRS})
 
-set(ibus_hkrime_icons_dir "${CMAKE_INSTALL_FULL_DATADIR}/ibus-hkrime/icons")
-set(ibus_hkrime_setup_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-hkrime/ibus-setup-hkrime")
-set(ibus_hkrime_handwriting_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-hkrime/ibus-handwriting-hkrime")
-set(ibus_hkrime_symbols_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-hkrime/ibus-symbols-hkrime")
-set(ibus_hkrime_clipboard_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ibus-hkrime/ibus-clipboard-hkrime")
-set(ibus_hkrime_symbols_dir "${CMAKE_INSTALL_FULL_DATADIR}/ibus-hkrime/symbols")
+set(ibus_hkrime_icons_dir "${CMAKE_INSTALL_FULL_DATADIR}/hkrime-ibus/icons")
+set(ibus_hkrime_setup_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/hkrime-ibus/ibus-setup-hkrime")
+set(ibus_hkrime_handwriting_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/hkrime-ibus/ibus-handwriting-hkrime")
+set(ibus_hkrime_symbols_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/hkrime-ibus/ibus-symbols-hkrime")
+set(ibus_hkrime_clipboard_path "${CMAKE_INSTALL_FULL_LIBEXECDIR}/hkrime-ibus/ibus-clipboard-hkrime")
+set(ibus_hkrime_symbols_dir "${CMAKE_INSTALL_FULL_DATADIR}/hkrime-ibus/symbols")
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/hkrime_config.h.in"
   "${CMAKE_CURRENT_BINARY_DIR}/hkrime_config.h"
@@ -75,13 +75,13 @@ configure_file(
   @ONLY)
 
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/hkrime.xml" DESTINATION "${CMAKE_INSTALL_DATADIR}/ibus/component")
-install(TARGETS ibus-engine-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-hkrime")
-install(PROGRAMS ibus-setup-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-hkrime")
-install(PROGRAMS ibus-handwriting-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-hkrime")
-install(PROGRAMS ibus-symbols-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-hkrime")
-install(PROGRAMS ibus-clipboard-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/ibus-hkrime")
-install(DIRECTORY icons DESTINATION "${CMAKE_INSTALL_DATADIR}/ibus-hkrime" FILES_MATCHING PATTERN "*.png")
-install(DIRECTORY symbols DESTINATION "${CMAKE_INSTALL_DATADIR}/ibus-hkrime" FILES_MATCHING PATTERN "*.txt")
+install(TARGETS ibus-engine-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/hkrime-ibus")
+install(PROGRAMS ibus-setup-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/hkrime-ibus")
+install(PROGRAMS ibus-handwriting-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/hkrime-ibus")
+install(PROGRAMS ibus-symbols-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/hkrime-ibus")
+install(PROGRAMS ibus-clipboard-hkrime DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/hkrime-ibus")
+install(DIRECTORY icons DESTINATION "${CMAKE_INSTALL_DATADIR}/hkrime-ibus" FILES_MATCHING PATTERN "*.png")
+install(DIRECTORY symbols DESTINATION "${CMAKE_INSTALL_DATADIR}/hkrime-ibus" FILES_MATCHING PATTERN "*.txt")
 install(FILES icons/hkrime.svg icons/hkrime-symbolic.svg DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
 install(FILES icons/hkrime.png DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps")
 install(FILES ibus-setup-hkrime.desktop im.hkrime.Handwriting.desktop im.hkrime.Symbols.desktop im.hkrime.Clipboard.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")

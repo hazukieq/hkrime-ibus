@@ -2,10 +2,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.6.0-1}"
+VERSION="${1:-1.6.1-1}"
 ARCH="$(dpkg --print-architecture)"
 OUT_DIR="${2:-/tmp}"
-HKRIME_ASSETS_DIR="${HKRIME_ASSETS_DIR:-/home/hazukie/Projects/common/trime-workspace/hkrime/app/src/main/assets/rime}"
+HKRIME_ASSETS_DIR="${HKRIME_ASSETS_DIR:-/home/hazukie/Projects/common/trime-workspace/hkrime/app/src/main/assets/hkrime}"
 PKG_NAME="hkrime-ibus"
 DEB_FILE="${OUT_DIR}/${PKG_NAME}_${VERSION}_ubuntu24.04_${ARCH}.deb"
 BUNDLE_FILE="${OUT_DIR}/hkrime-builtin-schemas.tar.xz"
@@ -19,7 +19,7 @@ cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build-core" \
   -DHKRIME_USE_CORE=ON \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/usr \
-  -DCMAKE_INSTALL_LIBEXECDIR=/usr/lib
+  -DCMAKE_INSTALL_LIBEXECDIR=/usr/libexec
 cmake --build "${ROOT_DIR}/build-core" -j"$(nproc)"
 
 # Build clean built-in schema bundle (TOML schemas + TSV dicts + scoring_profile + assoc + conv, zero personal data)
@@ -35,18 +35,25 @@ fi
 tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" "${BUNDLE_ITEMS[@]}"
 
 # Stage runtime files only
-install -Dm 755 "${ROOT_DIR}/build-core/ibus-engine-hkrime" "${STAGE}/usr/lib/ibus-hkrime/ibus-engine-hkrime"
-strip --strip-unneeded "${STAGE}/usr/lib/ibus-hkrime/ibus-engine-hkrime"
-install -Dm 755 "${ROOT_DIR}/ibus-setup-hkrime" "${STAGE}/usr/lib/ibus-hkrime/ibus-setup-hkrime"
+install -Dm 755 "${ROOT_DIR}/build-core/ibus-engine-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-engine-hkrime"
+strip --strip-unneeded "${STAGE}/usr/libexec/hkrime-ibus/ibus-engine-hkrime"
+install -Dm 755 "${ROOT_DIR}/ibus-setup-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-setup-hkrime"
+install -Dm 755 "${ROOT_DIR}/ibus-handwriting-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-handwriting-hkrime"
+install -Dm 755 "${ROOT_DIR}/ibus-symbols-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-symbols-hkrime"
+install -Dm 755 "${ROOT_DIR}/ibus-clipboard-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-clipboard-hkrime"
 install -Dm 644 "${ROOT_DIR}/build-core/hkrime.xml" "${STAGE}/usr/share/ibus/component/hkrime.xml"
 install -Dm 644 "${ROOT_DIR}/ibus-setup-hkrime.desktop" "${STAGE}/usr/share/applications/ibus-setup-hkrime.desktop"
+install -Dm 644 "${ROOT_DIR}/im.hkrime.Handwriting.desktop" "${STAGE}/usr/share/applications/im.hkrime.Handwriting.desktop"
+install -Dm 644 "${ROOT_DIR}/im.hkrime.Symbols.desktop" "${STAGE}/usr/share/applications/im.hkrime.Symbols.desktop"
+install -Dm 644 "${ROOT_DIR}/im.hkrime.Clipboard.desktop" "${STAGE}/usr/share/applications/im.hkrime.Clipboard.desktop"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/hkrime.svg"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime-symbolic.svg" "${STAGE}/usr/share/icons/hicolor/scalable/apps/hkrime-symbolic.svg"
 install -Dm 644 "${ROOT_DIR}/icons/hkrime.png" "${STAGE}/usr/share/icons/hicolor/256x256/apps/hkrime.png"
 install -Dm 644 "${BUNDLE_FILE}" "${STAGE}/usr/share/hkrime-ibus/hkrime-builtin-schemas.tar.xz"
 
-mkdir -p "${STAGE}/usr/share/ibus-hkrime/icons"
-install -m 644 "${ROOT_DIR}/icons/"*.png "${STAGE}/usr/share/ibus-hkrime/icons/"
+mkdir -p "${STAGE}/usr/share/hkrime-ibus/icons" "${STAGE}/usr/share/hkrime-ibus/symbols"
+install -m 644 "${ROOT_DIR}/icons/"*.png "${STAGE}/usr/share/hkrime-ibus/icons/"
+install -m 644 "${ROOT_DIR}/symbols/"*.txt "${STAGE}/usr/share/hkrime-ibus/symbols/"
 
 # Bundle GNOME Shell candidate theme extension system-wide
 EXT_DST="${STAGE}/usr/share/gnome-shell/extensions/hkrime-theme@hazukieq"

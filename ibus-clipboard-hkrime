@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Native GNOME (GTK4 + Libadwaita 1.x) Clipboard History panel for ibus-hkrime.
+"""Native GNOME (GTK4 + Libadwaita 1.x) Clipboard History panel for hkrime-ibus.
 
 Aligned with Android HardwareClipboardOverlay and Windows ToolPanelWindow(kClipboard):
 - Records system clipboard text into ~/.config/ibus/hkrime/clipboard_history.tsv
