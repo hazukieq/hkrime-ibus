@@ -1089,20 +1089,41 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
       return TRUE;
     }
     if (keyval == IBUS_KEY_space) {
-      if (hk_session_select_candidate(self->session, self->page_offset + self->cursor_in_page)) {
+      const uint32_t target = self->page_offset + self->cursor_in_page;
+      const gint64 t0_us = g_get_monotonic_time();
+      const bool ok = hk_session_select_candidate(self->session, target);
+      const gint64 t1_us = g_get_monotonic_time();
+      if (ok) {
         self->page_offset = 0;
         self->cursor_in_page = 0;
         ibus_hkrime_engine_update(self);
       }
+      const gint64 t2_us = g_get_monotonic_time();
+      hkrime_ibus_log("select", "src=space idx=%u ok=%d composing=%d sel=%.2f upd=%.2f ms=%.2f",
+                      target, (int)ok, (int)self->is_composing,
+                      (double)(t1_us - t0_us) / 1000.0,
+                      (double)(t2_us - t1_us) / 1000.0,
+                      (double)(t2_us - t0_us) / 1000.0);
       return TRUE;
     }
     if (keyval >= '1' && keyval <= '9') {
       guint idx = (guint)(keyval - '1');
-      if (idx < page_size &&
-          hk_session_select_candidate(self->session, self->page_offset + idx)) {
-        self->page_offset = 0;
-        self->cursor_in_page = 0;
-        ibus_hkrime_engine_update(self);
+      if (idx < page_size) {
+        const uint32_t target = self->page_offset + idx;
+        const gint64 t0_us = g_get_monotonic_time();
+        const bool ok = hk_session_select_candidate(self->session, target);
+        const gint64 t1_us = g_get_monotonic_time();
+        if (ok) {
+          self->page_offset = 0;
+          self->cursor_in_page = 0;
+          ibus_hkrime_engine_update(self);
+        }
+        const gint64 t2_us = g_get_monotonic_time();
+        hkrime_ibus_log("select", "src=digit idx=%u ok=%d composing=%d sel=%.2f upd=%.2f ms=%.2f",
+                        target, (int)ok, (int)self->is_composing,
+                        (double)(t1_us - t0_us) / 1000.0,
+                        (double)(t2_us - t1_us) / 1000.0,
+                        (double)(t2_us - t0_us) / 1000.0);
       }
       return TRUE;
     }
@@ -1369,11 +1390,21 @@ static void ibus_hkrime_engine_candidate_clicked(IBusEngine* engine,
   }
   if (!self->session || index >= g_hkrime_page_size ||
       self->page_offset + index >= self->last_num_candidates) return;
-  if (hk_session_select_candidate(self->session, self->page_offset + index)) {
+  const uint32_t target = self->page_offset + index;
+  const gint64 t0_us = g_get_monotonic_time();
+  const bool ok = hk_session_select_candidate(self->session, target);
+  const gint64 t1_us = g_get_monotonic_time();
+  if (ok) {
     self->page_offset = 0;
     self->cursor_in_page = 0;
     ibus_hkrime_engine_update(self);
   }
+  const gint64 t2_us = g_get_monotonic_time();
+  hkrime_ibus_log("select", "src=click idx=%u ok=%d composing=%d sel=%.2f upd=%.2f ms=%.2f",
+                  target, (int)ok, (int)self->is_composing,
+                  (double)(t1_us - t0_us) / 1000.0,
+                  (double)(t2_us - t1_us) / 1000.0,
+                  (double)(t2_us - t0_us) / 1000.0);
 }
 
 static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
