@@ -319,16 +319,17 @@ static void render_quick_menu(IBusHkrimeEngine* self) {
     // Tab 1: 开关 (aligned with Android HardwareMenuOverlay & hkrime-win)
     uint32_t f = hk_session_get_flags(self->session);
     gboolean horiz = (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_VERTICAL);
-    gchar* rows[7];
+    gchar* rows[8];
     rows[0] = g_strdup_printf("%s 繁体输出（当前%s）", (f & HK_FLAG_TRADITIONAL) ? "✓" : "○",
                               (f & HK_FLAG_TRADITIONAL) ? "繁体" : "简体");
     rows[1] = g_strdup_printf("%s Emoji 联想", (f & HK_FLAG_EMOJI) ? "✓" : "○");
     rows[2] = g_strdup_printf("%s 颜文字联想", (f & HK_FLAG_KAOMOJI) ? "✓" : "○");
-    rows[3] = g_strdup_printf("候选窗排列：%s", horiz ? "横排" : "竖排");
-    rows[4] = g_strdup_printf("每页候选数：%u 个", g_hkrime_page_size);
-    rows[5] = g_strdup_printf("候选拼音提示：%s", comment_mode_label(g_ibus_hkrime_settings.comment_mode));
-    rows[6] = g_strdup_printf("输入框内显示：%s", inline_mode_label());
-    for (guint i = 0; i < 7; ++i) {
+    rows[3] = g_strdup_printf("%s 中英混输", (f & HK_FLAG_ENGLISH_MIX) ? "✓" : "○");
+    rows[4] = g_strdup_printf("候选窗排列：%s", horiz ? "横排" : "竖排");
+    rows[5] = g_strdup_printf("每页候选数：%u 个", g_hkrime_page_size);
+    rows[6] = g_strdup_printf("候选拼音提示：%s", comment_mode_label(g_ibus_hkrime_settings.comment_mode));
+    rows[7] = g_strdup_printf("输入框内显示：%s", inline_mode_label());
+    for (guint i = 0; i < 8; ++i) {
       ibus_lookup_table_append_candidate(self->table, ibus_text_new_from_string(rows[i]));
       g_free(rows[i]);
       gchar lbl[4];
@@ -465,25 +466,31 @@ static void activate_quick_menu_item(IBusHkrimeEngine* self, guint idx, gboolean
         break;
       }
       case 3: {
+        gboolean next = !(f & HK_FLAG_ENGLISH_MIX);
+        hk_session_set_flags(self->session, HK_FLAG_ENGLISH_MIX, next ? HK_FLAG_ENGLISH_MIX : 0);
+        hkrime_save_input_bool("english_mix", next);
+        break;
+      }
+      case 4: {
         gboolean next_horiz = (g_ibus_hkrime_settings.lookup_table_orientation == IBUS_ORIENTATION_VERTICAL);
         hkrime_save_peripheral_pref("horizontal", next_horiz ? "true" : "false");
         break;
       }
-      case 4: {
+      case 5: {
         guint next = (g_hkrime_page_size >= 9) ? 3 : (g_hkrime_page_size + 1);
         gchar buf[8];
         g_snprintf(buf, sizeof(buf), "%u", next);
         hkrime_save_peripheral_pref("page_size", buf);
         break;
       }
-      case 5: {
+      case 6: {
         const char* next =
             (g_ibus_hkrime_settings.comment_mode == COMMENT_MODE_AUTO) ? "off" :
             (g_ibus_hkrime_settings.comment_mode == COMMENT_MODE_OFF) ? "show" : "auto";
         hkrime_save_peripheral_pref("comment_mode", next);
         break;
       }
-      case 6: {
+      case 7: {
         if (!g_ibus_hkrime_settings.embed_preedit_text) {
           hkrime_save_peripheral_pref("inline_preedit", "true");
           hkrime_save_peripheral_pref("preedit_style", "preview");
@@ -613,7 +620,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
   if (page_size < 3 || page_size > 9) page_size = 5;
 
   uint32_t req = self->page_offset + page_size + 1;
-  if (req < 16) req = 16;
+  if (req < 64) req = 64;
   const HkSnapshot* snap = hk_session_snapshot(self->session, req);
   if (!snap) {
     ibus_hkrime_hide_ui(self);
@@ -648,6 +655,19 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     self->cursor_in_page = 0;
   }
 
+  // Build page indicator: show exact "‹ 1/3 ›" when total is finite, or clean "‹ 1 ›"
+  // (matching Android) when more pages exist lazily, avoiding a drifting denominator.
+  const guint page_no = (self->page_offset / page_size) + 1;
+  const guint page_count = snap->num_candidates == 0
+      ? 1
+      : (snap->num_candidates + page_size - 1) / page_size;
+  gchar* page_badge = NULL;
+  if (snap->has_more) {
+    page_badge = g_strdup_printf("\xE2\x80\xB9 %u \xE2\x80\xBA", page_no);
+  } else if (page_count > 1 || self->page_offset > 0) {
+    page_badge = g_strdup_printf("\xE2\x80\xB9 %u/%u \xE2\x80\xBA", page_no, page_count);
+  }
+
   // Build preedit string
   const char* preedit_str = snap->preedit ? snap->preedit : "";
   if (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW &&
@@ -669,12 +689,28 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     ibus_engine_update_preedit_text_with_mode((IBusEngine*)self, preedit_text,
                                               char_len, TRUE, IBUS_ENGINE_PREEDIT_CLEAR);
     self->preedit_visible = TRUE;
-    if (self->limit_notice_active) {
-      gchar* notice = g_strdup_printf("已达 %d 键上限", HKRIME_MAX_CODE_LENGTH);
-      IBusText* aux = ibus_text_new_from_string(notice);
-      guint nlen = (guint)g_utf8_strlen(notice, -1);
-      ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0xd93025, 0, nlen);
-      g_free(notice);
+    if (self->limit_notice_active || page_badge) {
+      gchar* combined = NULL;
+      if (self->limit_notice_active && page_badge) {
+        combined = g_strdup_printf("已达 %d 键上限\t%s", HKRIME_MAX_CODE_LENGTH, page_badge);
+      } else if (self->limit_notice_active) {
+        combined = g_strdup_printf("已达 %d 键上限", HKRIME_MAX_CODE_LENGTH);
+      } else {
+        combined = g_strdup_printf("\t%s", page_badge);
+      }
+      IBusText* aux = ibus_text_new_from_string(combined);
+      guint total = (guint)g_utf8_strlen(combined, -1);
+      if (self->limit_notice_active) {
+        guint badge_len = page_badge ? (guint)g_utf8_strlen(page_badge, -1) : 0;
+        guint notice_end = (badge_len > 0 && total > badge_len + 1) ? (total - badge_len - 1) : total;
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0xd93025, 0, notice_end);
+        if (badge_len > 0 && total > badge_len) {
+          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, total - badge_len, total);
+        }
+      } else {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, 0, total);
+      }
+      g_free(combined);
       ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
       self->aux_visible = TRUE;
     } else if (self->aux_visible) {
@@ -682,16 +718,32 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
       self->aux_visible = FALSE;
     }
   } else {
-    if (self->limit_notice_active) {
+    if (self->limit_notice_active || page_badge) {
       g_object_ref_sink(preedit_text);
       g_object_unref(preedit_text);
-      gchar* combined = g_strdup_printf("%s  · 已达 %d 键上限",
-                                        preedit_str, HKRIME_MAX_CODE_LENGTH);
+      gchar* combined = NULL;
+      if (self->limit_notice_active && page_badge) {
+        combined = g_strdup_printf("%s  · 已达 %d 键上限\t%s",
+                                   preedit_str, HKRIME_MAX_CODE_LENGTH, page_badge);
+      } else if (self->limit_notice_active) {
+        combined = g_strdup_printf("%s  · 已达 %d 键上限",
+                                   preedit_str, HKRIME_MAX_CODE_LENGTH);
+      } else {
+        combined = g_strdup_printf("%s\t%s", preedit_str, page_badge);
+      }
       IBusText* aux = ibus_text_new_from_string(combined);
       guint total = (guint)g_utf8_strlen(combined, -1);
-      if (total > char_len) {
-        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND,
-                                   0xd93025, char_len, total);
+      if (self->limit_notice_active) {
+        guint badge_len = page_badge ? (guint)g_utf8_strlen(page_badge, -1) : 0;
+        guint notice_end = (badge_len > 0 && total > badge_len + 1) ? (total - badge_len - 1) : total;
+        if (notice_end > char_len) {
+          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0xd93025, char_len, notice_end);
+        }
+        if (badge_len > 0 && total > badge_len) {
+          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, total - badge_len, total);
+        }
+      } else if (total > char_len) {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, char_len, total);
       }
       g_free(combined);
       ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
@@ -704,6 +756,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
       self->preedit_visible = FALSE;
     }
   }
+  g_free(page_badge);
 
   // Populate lookup table for current page
   ibus_lookup_table_clear(self->table);

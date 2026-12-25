@@ -18,12 +18,14 @@ class HkrimeMarqueeViewport extends St.Widget {
             ...params,
         });
         this._fixedWidth = -1;
+        this._trackWidth = -1;
     }
 
-    setFixedWidth(w) {
-        if (this._fixedWidth === w)
+    setFixedWidth(w, trackW = -1) {
+        if (this._fixedWidth === w && this._trackWidth === trackW)
             return;
         this._fixedWidth = w;
+        this._trackWidth = trackW;
         this.queue_relayout();
     }
 
@@ -50,16 +52,16 @@ class HkrimeMarqueeViewport extends St.Widget {
             return;
         const availW = box.get_width();
         const availH = box.get_height();
-        const [, natW] = child.get_preferred_width(-1);
-        const [, natH] = child.get_preferred_height(-1);
-        const childW = this._fixedWidth > 0 ? Math.max(availW, Math.ceil(natW)) : availW;
-        const childH = Math.min(availH, Math.ceil(natH));
-        const y = Math.max(0, Math.floor((availH - childH) / 2));
+        // Never call child.get_preferred_width/height inside vfunc_allocate():
+        // use the explicit marquee track width when scrolling, otherwise fill availW x availH.
+        const childW = (this._fixedWidth > 0 && this._trackWidth > availW)
+            ? this._trackWidth
+            : availW;
         child.allocate(new Clutter.ActorBox({
             x1: 0,
-            y1: y,
+            y1: 0,
             x2: childW,
-            y2: y + childH,
+            y2: availH,
         }));
     }
 });
@@ -90,6 +92,7 @@ export default class HkrimeThemeExtension extends Extension {
         this._manager = IBusManager.getIBusManager();
         this._popup = this._manager?._candidatePopup;
         this._installPositionStabilizer();
+        this._installHeaderPageBadge();
         this._installCandidateMarquee();
         this._installPanelBrand();
         this._installToolWindowAutoFocus();
@@ -100,6 +103,7 @@ export default class HkrimeThemeExtension extends Extension {
         this._removeToolWindowAutoFocus();
         this._removePanelBrand();
         this._removeCandidateMarquee();
+        this._removeHeaderPageBadge();
         this._removePositionStabilizer();
         if (this._signals) {
             for (const [obj, id] of this._signals) {
@@ -112,6 +116,14 @@ export default class HkrimeThemeExtension extends Extension {
         this._manager = null;
         this._settings = null;
         this._ifaceSettings = null;
+    }
+
+    _isHkrimeActive() {
+        const eng = this._manager?._currentEngineName;
+        if (eng)
+            return eng === 'hkrime';
+        const cur = Main.panel?.statusArea?.keyboard?._inputSourceManager?.currentSource;
+        return cur?.type === 'ibus' && cur?.id === 'hkrime';
     }
 
     _installPositionStabilizer() {
@@ -129,8 +141,7 @@ export default class HkrimeThemeExtension extends Extension {
         this._calculateSide = side => {
             const area = popup._workArea;
             const cursor = popup._sourceExtents;
-            const eng = this._manager?._currentEngineName;
-            if (eng !== 'hkrime' ||
+            if (!this._isHkrimeActive() ||
                 side !== St.Side.TOP || !area || !cursor)
                 return original.call(popup, side);
 
@@ -161,9 +172,8 @@ export default class HkrimeThemeExtension extends Extension {
         const cursor = popup._dummyCursor;
         if (cursor) {
             const id = cursor.connect('notify::allocation', () => {
-                const eng = this._manager?._currentEngineName;
                 if (!popup.visible || this._relayoutId ||
-                    eng !== 'hkrime')
+                    !this._isHkrimeActive())
                     return;
                 this._relayoutId = GLib.idle_add(GLib.PRIORITY_HIGH_IDLE, () => {
                     this._relayoutId = 0;
@@ -175,6 +185,122 @@ export default class HkrimeThemeExtension extends Extension {
             this._signals.push([cursor, id]);
         }
         popup.queue_relayout();
+    }
+
+    _installHeaderPageBadge() {
+        const popup = this._popup;
+        const aux = popup?._auxText;
+        const content = aux?.get_parent();
+        if (!popup || !aux || !content || this._headerRow)
+            return;
+
+        const children = content.get_children();
+        const auxIdx = children.indexOf(aux);
+        if (auxIdx < 0)
+            return;
+
+        // Keep popup._auxText as a read-only data carrier (0x0 hidden visually, visible=true
+        // so CandidatePopup._updateVisibility() stays 100% untouched) and render the split
+        // header cleanly in _headerRow = [_auxDisplay (left), _pageBadge (right)].
+        // Never mutating aux.text makes syncAux() completely idempotent with zero re-entrancy.
+        const row = new St.BoxLayout({
+            style_class: 'hkrime-header-row',
+            x_expand: true,
+            x_align: Clutter.ActorAlign.FILL,
+            y_align: Clutter.ActorAlign.CENTER,
+            visible: aux.visible,
+        });
+        const display = new St.Label({
+            style_class: 'candidate-popup-text',
+            x_expand: true,
+            x_align: Clutter.ActorAlign.START,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        display.clutter_text.ellipsize = Pango.EllipsizeMode.START;
+
+        const badge = new St.Label({
+            style_class: 'hkrime-page-badge',
+            visible: false,
+            x_expand: false,
+            x_align: Clutter.ActorAlign.END,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        badge.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+
+        row.add_child(display);
+        row.add_child(badge);
+        content.insert_child_at_index(row, auxIdx);
+
+        this._origAuxStyle = aux.get_style();
+        this._origAuxOpacity = aux.opacity;
+        aux.set_style('width: 0px; height: 0px; max-width: 0px; max-height: 0px; padding: 0; margin: 0; border-width: 0;');
+        aux.opacity = 0;
+
+        this._headerRow = row;
+        this._auxDisplay = display;
+        this._pageBadge = badge;
+
+        const syncAux = () => {
+            const raw = aux.text || '';
+            const tab = raw.indexOf('\t');
+            if (!this._isHkrimeActive() || tab < 0) {
+                display.text = raw;
+                display.visible = raw.length > 0;
+                badge.visible = false;
+                badge.text = '';
+                row.remove_style_class_name('hkrime-header-page-only');
+                return;
+            }
+            const left = raw.slice(0, tab);
+            const right = raw.slice(tab + 1).trim();
+            display.text = left;
+            display.visible = left.length > 0;
+            badge.text = right;
+            badge.visible = right.length > 0;
+            if (left.length === 0 && right.length > 0)
+                row.add_style_class_name('hkrime-header-page-only');
+            else
+                row.remove_style_class_name('hkrime-header-page-only');
+        };
+
+        this._auxLabelNotifyId = aux.connect('notify::text', syncAux);
+        this._auxVisibleId = aux.connect('notify::visible', () => {
+            row.visible = aux.visible;
+            if (!aux.visible) {
+                badge.visible = false;
+                badge.text = '';
+            } else {
+                syncAux();
+            }
+        });
+        syncAux();
+    }
+
+    _removeHeaderPageBadge() {
+        const popup = this._popup;
+        const aux = popup?._auxText;
+        if (this._auxLabelNotifyId && aux) {
+            aux.disconnect(this._auxLabelNotifyId);
+            this._auxLabelNotifyId = 0;
+        }
+        if (this._auxVisibleId && aux) {
+            aux.disconnect(this._auxVisibleId);
+            this._auxVisibleId = 0;
+        }
+        if (aux) {
+            aux.set_style(this._origAuxStyle ?? null);
+            if (this._origAuxOpacity !== undefined)
+                aux.opacity = this._origAuxOpacity;
+        }
+        if (this._headerRow) {
+            const content = this._headerRow.get_parent();
+            if (content)
+                content.remove_child(this._headerRow);
+            this._headerRow.destroy();
+            this._headerRow = null;
+            this._auxDisplay = null;
+            this._pageBadge = null;
+        }
     }
 
     _installCandidateMarquee() {
@@ -191,6 +317,10 @@ export default class HkrimeThemeExtension extends Extension {
         if (popup._preeditText?.clutter_text) {
             this._origPreeditEllipsize = popup._preeditText.clutter_text.ellipsize;
             popup._preeditText.clutter_text.ellipsize = Pango.EllipsizeMode.START;
+        }
+        if (popup._auxText?.clutter_text) {
+            this._origAuxEllipsize = popup._auxText.clutter_text.ellipsize;
+            popup._auxText.clutter_text.ellipsize = Pango.EllipsizeMode.START;
         }
 
         for (const box of area._candidateBoxes) {
@@ -244,7 +374,7 @@ export default class HkrimeThemeExtension extends Extension {
         area.setCandidates = (indexes, candidates, cursorPosition, cursorVisible) => {
             this._stopCandidateMarquee();
             origSetCandidates(indexes, candidates, cursorPosition, cursorVisible);
-            if (this._manager?._currentEngineName !== 'hkrime') {
+            if (!this._isHkrimeActive()) {
                 for (const box of this._marqueeWrapped) {
                     box._hkClip.setFixedWidth(-1);
                     box._candidateLabel.set_width(-1);
@@ -286,42 +416,75 @@ export default class HkrimeThemeExtension extends Extension {
         }
     }
 
+    _estimateCandidateWidth(text) {
+        if (!text) return 0;
+        let w = 0;
+        for (let i = 0; i < text.length; i++) {
+            w += text.charCodeAt(i) < 0x80 ? 8.5 : 15.5;
+        }
+        return w;
+    }
+
     _scheduleCandidateMarquee(area) {
         const isHoriz = area._orientation === IBus.Orientation.HORIZONTAL;
         const maxW = isHoriz ? 148 : 212;
-        const overflowing = [];
+        const maybeOverflowing = [];
 
+        // Zero synchronous Pango get_preferred_width() on the typing hot path:
+        // cap estimated-overflowing labels immediately in O(1), and defer exact
+        // Pango measurement until the 650ms idle delay before marquee actually starts.
         for (const box of this._marqueeWrapped) {
+            const label = box._candidateLabel;
             if (!box.visible) {
-                box._hkClip.setFixedWidth(-1);
-                box._candidateLabel.set_width(-1);
+                if (box._hkWasOverflow) {
+                    box._hkClip.setFixedWidth(-1);
+                    label.set_width(-1);
+                    box._hkWasOverflow = false;
+                }
                 continue;
             }
-            const label = box._candidateLabel;
-            label.set_width(-1);
-            label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
-            const [, natW] = label.get_preferred_width(-1);
-            const fullW = Math.ceil(natW);
-
-            if (fullW > maxW + 1) {
+            const estW = this._estimateCandidateWidth(label.text);
+            if (estW > maxW - 14) {
                 box._hkClip.setFixedWidth(maxW);
                 label.set_width(maxW);
                 label.clutter_text.ellipsize = Pango.EllipsizeMode.END;
-                overflowing.push({box, fullW, maxW});
-            } else {
+                box._hkWasOverflow = true;
+                maybeOverflowing.push(box);
+            } else if (box._hkWasOverflow) {
                 box._hkClip.setFixedWidth(-1);
                 label.set_width(-1);
                 label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+                box._hkWasOverflow = false;
             }
         }
 
-        if (overflowing.length === 0)
+        if (maybeOverflowing.length === 0)
             return;
 
         this._marqueeDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 650, () => {
             this._marqueeDelayId = 0;
             if (!this._popup?.visible)
                 return GLib.SOURCE_REMOVE;
+
+            const overflowing = [];
+            for (const box of maybeOverflowing) {
+                if (!box.visible) continue;
+                const label = box._candidateLabel;
+                label.set_width(-1);
+                label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+                const [, natW] = label.get_preferred_width(-1);
+                const fullW = Math.ceil(natW);
+                if (fullW > maxW + 1) {
+                    overflowing.push({box, fullW, maxW});
+                } else {
+                    box._hkClip.setFixedWidth(-1);
+                    label.set_width(-1);
+                    box._hkWasOverflow = false;
+                }
+            }
+            if (overflowing.length === 0)
+                return GLib.SOURCE_REMOVE;
+
             this._marqueeActive = true;
             const GAP_PX = 32;
             const SPEED_PX_PER_SEC = 36;
@@ -331,6 +494,7 @@ export default class HkrimeThemeExtension extends Extension {
                 const label = box._candidateLabel;
                 const clone = box._hkClone;
                 const track = box._hkTrack;
+                box._hkClip.setFixedWidth(maxW, fullW * 2 + GAP_PX);
                 label.set_width(fullW);
                 label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
                 clone.text = label.text;
@@ -388,6 +552,9 @@ export default class HkrimeThemeExtension extends Extension {
             if (popup._preeditText?.clutter_text && this._origPreeditEllipsize !== undefined) {
                 popup._preeditText.clutter_text.ellipsize = this._origPreeditEllipsize;
             }
+            if (popup._auxText?.clutter_text && this._origAuxEllipsize !== undefined) {
+                popup._auxText.clutter_text.ellipsize = this._origAuxEllipsize;
+            }
         }
         if (this._marqueeWrapped) {
             for (const box of this._marqueeWrapped) {
@@ -427,6 +594,7 @@ export default class HkrimeThemeExtension extends Extension {
 
     _installPanelBrand() {
         this._brandSignals = [];
+        this._brandDestroySignals = [];
         this._panelIcon = null;
         this._menuIcon = null;
         this._brandedLabel = null;
@@ -458,6 +626,12 @@ export default class HkrimeThemeExtension extends Extension {
     }
 
     _clearPanelBrandActors() {
+        if (this._brandDestroySignals) {
+            for (const [obj, id] of this._brandDestroySignals) {
+                try { obj.disconnect(id); } catch (_) {}
+            }
+            this._brandDestroySignals = [];
+        }
         const panelIcon = this._panelIcon;
         this._panelIcon = null;
         if (panelIcon) {
@@ -532,21 +706,21 @@ export default class HkrimeThemeExtension extends Extension {
                     if (txt && txt.includes('Rime')) {
                         this._brandedMenuLabel = menuItem.label;
                         this._originalMenuText = txt;
-                        menuItem.label.connect('destroy', () => {
+                        this._brandDestroySignals.push([menuItem.label, menuItem.label.connect('destroy', () => {
                             if (this._brandedMenuLabel === menuItem.label) {
                                 this._brandedMenuLabel = null;
                                 this._originalMenuText = null;
                             }
-                        });
+                        })]);
                         menuItem.label.set_text(txt.replace(/\bRime\b/g, 'HKRIME'));
                     }
                 }
                 if (menuItem.indicator) {
                     this._brandedMenuIndicator = menuItem.indicator;
-                    menuItem.indicator.connect('destroy', () => {
+                    this._brandDestroySignals.push([menuItem.indicator, menuItem.indicator.connect('destroy', () => {
                         if (this._brandedMenuIndicator === menuItem.indicator)
                             this._brandedMenuIndicator = null;
-                    });
+                    })]);
                     menuItem.indicator.hide();
                     this._menuIcon = new St.Icon({
                         gicon: this._symbolicGicon,
@@ -554,10 +728,10 @@ export default class HkrimeThemeExtension extends Extension {
                         style_class: 'popup-menu-icon',
                     });
                     const createdMenuIcon = this._menuIcon;
-                    createdMenuIcon.connect('destroy', () => {
+                    this._brandDestroySignals.push([createdMenuIcon, createdMenuIcon.connect('destroy', () => {
                         if (this._menuIcon === createdMenuIcon)
                             this._menuIcon = null;
-                    });
+                    })]);
                     menuItem.add_child(createdMenuIcon);
                 }
             }
@@ -567,10 +741,10 @@ export default class HkrimeThemeExtension extends Extension {
             const indicatorLabel = kb._indicatorLabels?.[rimeIndex];
             if (isRimeActive && indicatorLabel && kb._container) {
                 this._brandedLabel = indicatorLabel;
-                indicatorLabel.connect('destroy', () => {
+                this._brandDestroySignals.push([indicatorLabel, indicatorLabel.connect('destroy', () => {
                     if (this._brandedLabel === indicatorLabel)
                         this._brandedLabel = null;
-                });
+                })]);
                 indicatorLabel.hide();
                 this._panelIcon = new St.Icon({
                     gicon: this._symbolicGicon,
@@ -578,10 +752,10 @@ export default class HkrimeThemeExtension extends Extension {
                     style_class: 'system-status-icon',
                 });
                 const createdPanelIcon = this._panelIcon;
-                createdPanelIcon.connect('destroy', () => {
+                this._brandDestroySignals.push([createdPanelIcon, createdPanelIcon.connect('destroy', () => {
                     if (this._panelIcon === createdPanelIcon)
                         this._panelIcon = null;
-                });
+                })]);
                 kb._container.add_child(createdPanelIcon);
             }
         } catch (e) {
@@ -590,6 +764,7 @@ export default class HkrimeThemeExtension extends Extension {
     }
 
     _installToolWindowAutoFocus() {
+        this._focusIdleIds = new Set();
         const TOOL_IDS = new Set([
             'im.hkrime.Symbols',
             'im.hkrime.Clipboard',
@@ -603,12 +778,14 @@ export default class HkrimeThemeExtension extends Extension {
                 const wmClass = win.get_wm_class?.() || '';
                 if (!TOOL_IDS.has(appId) && !TOOL_IDS.has(wmClass))
                     return;
-                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    this._focusIdleIds?.delete(id);
                     try {
                         Main.activateWindow(win);
                     } catch (_) {}
                     return GLib.SOURCE_REMOVE;
                 });
+                this._focusIdleIds.add(id);
             } catch (_) {}
         });
     }
@@ -617,6 +794,13 @@ export default class HkrimeThemeExtension extends Extension {
         if (this._winCreatedId) {
             global.display.disconnect(this._winCreatedId);
             this._winCreatedId = 0;
+        }
+        if (this._focusIdleIds) {
+            for (const id of this._focusIdleIds) {
+                GLib.Source.remove(id);
+            }
+            this._focusIdleIds.clear();
+            this._focusIdleIds = null;
         }
     }
 

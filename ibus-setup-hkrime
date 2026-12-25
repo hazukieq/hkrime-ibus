@@ -1441,6 +1441,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         features = [
             ("Emoji 联想", "emoji", "☺", "amber", "😊  🎉", "在候选中显示匹配的表情符号"),
             ("颜文字联想", "kaomoji", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
+            ("中英混输", "english_mix", "En", "mint", "WiFi / GitHub", "在候选中附带英文单词（关闭后仅保留中文）"),
             ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.tsv", "按自定义编码输入固定短语"),
         ]
         for title, key, symbol, color, example, hint in features:

@@ -199,16 +199,18 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   const bool emoji = GetBool(inp, "emoji").value_or(true);
   const bool kaomoji = GetBool(inp, "kaomoji").value_or(true);
   const bool custom_phrase = GetBool(inp, "custom_phrase").value_or(true);
+  const bool english_mix = GetBool(inp, "english_mix").value_or(true);
 
   const uint32_t mask = HK_FLAG_GRAMMAR | HK_FLAG_NEURAL_LM | HK_FLAG_NEURAL_MANDARIN |
                         HK_FLAG_NEURAL_LEARNING | HK_FLAG_PERSONAL_CORPUS |
                         HK_FLAG_TRADITIONAL | HK_FLAG_EMOJI | HK_FLAG_KAOMOJI |
-                        HK_FLAG_CUSTOM_PHRASE;
+                        HK_FLAG_CUSTOM_PHRASE | HK_FLAG_ENGLISH_MIX;
   uint32_t flags = 0;
   if (traditional) flags |= HK_FLAG_TRADITIONAL;
   if (emoji) flags |= HK_FLAG_EMOJI;
   if (kaomoji) flags |= HK_FLAG_KAOMOJI;
   if (custom_phrase) flags |= HK_FLAG_CUSTOM_PHRASE;
+  if (english_mix) flags |= HK_FLAG_ENGLISH_MIX;
   if (sentence) {
     if (grammar) flags |= HK_FLAG_GRAMMAR;
     if (neural_lm) {
