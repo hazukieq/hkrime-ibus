@@ -160,6 +160,7 @@ struct _IBusHkrimeEngineClass {
 };
 
 static IBusHkrimeEngine* current_engine = NULL;
+static GPtrArray* g_active_engines = NULL;
 static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self);
 
 static gboolean flush_pending_hw_commit_cb(gpointer user_data) {
@@ -1061,7 +1062,8 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
   // - Vertical layout: Up/Down move highlight (cross-page), Left/Right page prev/next
   // - Horizontal layout: Left/Right move highlight (cross-page), Up/Down page prev/next
   // - Space selects highlighted slot; 1-9 selects slot on current page
-  if (self->is_composing && !(hk_mods & HK_MOD_SHIFT)) {
+  if (self->is_composing && !(hk_mods & HK_MOD_SHIFT) &&
+      !hk_session_is_awaiting_tone(self->session)) {
     guint page_size = g_hkrime_page_size;
     if (page_size < 3 || page_size > 9) page_size = 5;
     const gboolean is_vertical =
@@ -1521,14 +1523,29 @@ static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
   } else if (!g_strcmp0(prop_name, "Preferences")) {
     spawn_setup_window();
   } else if (!g_strcmp0(prop_name, "deploy")) {
-    // Destroy live session first so hk_engine_deploy can safely reload
-    if (self->session) {
+    // Destroy ALL live engine sessions so hk_engine_deploy sees engine.use_count() == 1
+    if (g_active_engines) {
+      for (guint i = 0; i < g_active_engines->len; ++i) {
+        IBusHkrimeEngine* eng = (IBusHkrimeEngine*)g_ptr_array_index(g_active_engines, i);
+        if (eng && eng->session) {
+          hk_session_destroy(eng->session);
+          eng->session = NULL;
+        }
+      }
+    } else if (self->session) {
       hk_session_destroy(self->session);
       self->session = NULL;
     }
     ibus_hkrime_hide_ui(self);
     ibus_hkrime_start(TRUE);
-    ibus_hkrime_create_session(self);
+    if (g_active_engines) {
+      for (guint i = 0; i < g_active_engines->len; ++i) {
+        IBusHkrimeEngine* eng = (IBusHkrimeEngine*)g_ptr_array_index(g_active_engines, i);
+        if (eng) ibus_hkrime_create_session(eng);
+      }
+    } else {
+      ibus_hkrime_create_session(self);
+    }
     ibus_hkrime_engine_update(self);
   } else if (!g_strcmp0(prop_name, "sync")) {
     if (g_hk_engine) {
@@ -1547,6 +1564,8 @@ static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
 }
 
 static void ibus_hkrime_engine_init(IBusHkrimeEngine* self) {
+  if (!g_active_engines) g_active_engines = g_ptr_array_new();
+  g_ptr_array_add(g_active_engines, self);
   ibus_hkrime_create_session(self);
   if (!current_engine) current_engine = self;
 
@@ -1641,6 +1660,7 @@ static void ibus_hkrime_engine_init(IBusHkrimeEngine* self) {
 }
 
 static void ibus_hkrime_engine_destroy(IBusHkrimeEngine* self) {
+  if (g_active_engines) g_ptr_array_remove_fast(g_active_engines, self);
   if (current_engine == self) current_engine = NULL;
   cancel_focus_out_boundary(self);
   clear_limit_notice(self);

@@ -507,6 +507,8 @@ def get_gnome_extension_state() -> str:
 
 PREEDIT_STYLES = [("composition", "输入编码"), ("preview", "首选词")]
 COMMENT_MODES = [("auto", "自动"), ("off", "关闭"), ("show", "始终")]
+TONE_DISPLAY_MODES = [("", "跟随方案"), ("vowel", "元音标调"), ("suffix", "上标"), ("off", "关闭")]
+TONE_TRIGGERS = [("", "默认 ;"), ("tab", "Tab"), ("\\", "\\"), ("/", "/")]
 COLOR_MODES = [("auto", "自动"), ("light", "浅色"), ("dark", "深色")]
 
 # Theme ID, display name, background and selection color.
@@ -2002,6 +2004,33 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                                     active=read_bool(self._patch, prefix + "grammar", legacy))
             grammar.connect("notify::active", lambda sw, _: self._set_key(prefix + "grammar", sw.get_active()))
             group.add(grammar)
+            phono = doc.get("phonology")
+            if isinstance(phono, dict) and phono.get("tones"):
+                tone_grp = Adw.PreferencesGroup(
+                    title="声调输入",
+                    description="候选栏注音受「外观 → 候选拼音提示」总开关控制，关闭提示时仅在预编辑中显示声调",
+                )
+                page.add(tone_grp)
+                cur_mode = read_str(
+                    self._patch, prefix + "tone_display_mode",
+                    read_str(self._patch, "input/tone_display_mode", ""),
+                )
+                mode_row = Adw.ActionRow(title="声调显示")
+                mode_row.add_suffix(segmented(
+                    TONE_DISPLAY_MODES, cur_mode,
+                    lambda value, p=prefix: self._set_key(p + "tone_display_mode", value),
+                ))
+                tone_grp.add(mode_row)
+                cur_trig = read_str(
+                    self._patch, prefix + "tone_trigger",
+                    read_str(self._patch, "input/tone_trigger", ""),
+                )
+                trig_row = Adw.ActionRow(title="声调引导键", subtitle="音节后按引导键再按调号筛选，连按两次输出符号")
+                trig_row.add_suffix(segmented(
+                    TONE_TRIGGERS, cur_trig,
+                    lambda value, p=prefix: self._set_key(p + "tone_trigger", value),
+                ))
+                tone_grp.add(trig_row)
         schema = doc["schema"]
         lexicon = doc.get("lexicon") or {}
         info = Adw.PreferencesGroup(title="方案信息")
