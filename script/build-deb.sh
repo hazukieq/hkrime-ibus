@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-1.6.1-1}"
 ARCH="$(dpkg --print-architecture)"
 OUT_DIR="${2:-/tmp}"
-HKRIME_ASSETS_DIR="${HKRIME_ASSETS_DIR:-/home/hazukie/Projects/common/trime-workspace/hkrime/app/src/main/assets/hkrime}"
+HKRIME_SCHEMAS_DIR="${HKRIME_SCHEMAS_DIR:-/home/hazukie/gitrepos/hkrime-builtin-schemas}"
 PKG_NAME="hkrime-ibus"
 DEB_FILE="${OUT_DIR}/${PKG_NAME}_${VERSION}_ubuntu24.04_${ARCH}.deb"
 BUNDLE_FILE="${OUT_DIR}/hkrime-builtin-schemas.tar.xz"
@@ -22,23 +22,12 @@ cmake -S "${ROOT_DIR}" -B "${ROOT_DIR}/build-core" \
   -DCMAKE_INSTALL_LIBEXECDIR=/usr/libexec
 cmake --build "${ROOT_DIR}/build-core" -j"$(nproc)"
 
-# Build clean built-in schema bundle (TOML schemas + TSV dicts + scoring_profile + assoc + conv, zero personal data)
-if [ ! -f "${HKRIME_ASSETS_DIR}/schemas/hakka.toml" ] || \
-   [ ! -f "${HKRIME_ASSETS_DIR}/schemas/rime_ice.toml" ]; then
-  echo "ERROR: Missing hakka/rime_ice assets in HKRIME_ASSETS_DIR=${HKRIME_ASSETS_DIR}" >&2
+# Build audited built-in schema bundle from fixed hkrime-builtin-schemas repo (zero personal data)
+if [ ! -x "${HKRIME_SCHEMAS_DIR}/script/audit-and-pack.sh" ]; then
+  echo "ERROR: Missing audited hkrime-builtin-schemas repo at HKRIME_SCHEMAS_DIR=${HKRIME_SCHEMAS_DIR}" >&2
   exit 1
 fi
-BUNDLE_ITEMS=(schemas dicts assoc conv)
-if [ -f "${HKRIME_ASSETS_DIR}/scoring_profile.toml" ]; then
-  BUNDLE_ITEMS+=(scoring_profile.toml)
-fi
-# Hard privacy guard: refuse to bundle any personal/private lexicons, userdb, or personal weights
-if find "${HKRIME_ASSETS_DIR}/schemas" "${HKRIME_ASSETS_DIR}/dicts" "${HKRIME_ASSETS_DIR}/assoc" "${HKRIME_ASSETS_DIR}/conv" \
-    -type f \( -iname '*personal*' -o -iname '*private*' -o -iname '*.hkudb' -o -iname '*userdb*' -o -iname '*nlm*' -o -iname '*bilingual*' \) | grep -q .; then
-  echo "ERROR: Refusing to package private/personal files from ${HKRIME_ASSETS_DIR}" >&2
-  exit 1
-fi
-tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" "${BUNDLE_ITEMS[@]}"
+"${HKRIME_SCHEMAS_DIR}/script/audit-and-pack.sh" "${BUNDLE_FILE}"
 
 # Stage runtime files only
 install -Dm 755 "${ROOT_DIR}/build-core/ibus-engine-hkrime" "${STAGE}/usr/libexec/hkrime-ibus/ibus-engine-hkrime"
