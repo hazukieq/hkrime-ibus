@@ -25,8 +25,7 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango  #
 EXT_UUID = "hkrime-theme@hazukieq"
 EXT_SCHEMA_ID = "org.gnome.shell.extensions.hkrime-theme"
 
-RELEASE_TAG = "v1.6.0"
-RELEASE_BASE_URL = f"https://github.com/hazukieq/hkrime-ibus/releases/download/{RELEASE_TAG}"
+MODEL_RELEASE_BASE_URL = "https://github.com/hazukieq/hkrime-model/releases/latest/download"
 
 BUILTIN_SCHEMA_BUNDLE_NAME = "hkrime-builtin-schemas.tar.xz"
 BUILTIN_SCHEMA_PATHS = [
@@ -34,21 +33,35 @@ BUILTIN_SCHEMA_PATHS = [
     Path(__file__).resolve().parent / "dist" / BUILTIN_SCHEMA_BUNDLE_NAME,
 ]
 
-# Public KenLM models only (zero personal data / no private neural weights)
+# Public models only from hazukieq/hkrime-model (zero personal data / no private neural weights)
 PUBLIC_MODELS = [
     {
         "filename": "hakka.klm",
         "title": "客语文法模型",
         "size": "1.2 MB",
-        "url": f"{RELEASE_BASE_URL}/hakka.klm",
+        "url": f"{MODEL_RELEASE_BASE_URL}/hakka.klm",
         "sha256": "d68d88f5ef47d7b680efdb3dc445bd359e6479aa9610433a45a42cf5e5d2dc5a",
     },
     {
         "filename": "zh-hans.klm",
         "title": "通用汉语文法模型",
         "size": "14 MB",
-        "url": f"{RELEASE_BASE_URL}/zh-hans.klm",
+        "url": f"{MODEL_RELEASE_BASE_URL}/zh-hans.klm",
         "sha256": "d5705a8f8efa41733f75ec4a61ee76331ca634150ff01ff5c3c5892a2b84ffbf",
+    },
+    {
+        "filename": "zh-hans_tlm.bin",
+        "title": "通用汉语神经模型",
+        "size": "7.6 MB",
+        "url": f"{MODEL_RELEASE_BASE_URL}/zh-hans_tlm.bin",
+        "sha256": "7897296ff99223eb3bd5524262eb129de7037739cc9004284d741b772ec457ec",
+    },
+    {
+        "filename": "hkhw.bin",
+        "title": "手写识别模型",
+        "size": "6.1 MB",
+        "url": f"{MODEL_RELEASE_BASE_URL}/hkhw.bin",
+        "sha256": "1650f745c6cb446520caff63a2864118ee0f8e290a59d77505b0f00beddaae10",
     },
 ]
 

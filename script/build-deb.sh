@@ -32,6 +32,12 @@ BUNDLE_ITEMS=(schemas dicts assoc conv)
 if [ -f "${HKRIME_ASSETS_DIR}/scoring_profile.toml" ]; then
   BUNDLE_ITEMS+=(scoring_profile.toml)
 fi
+# Hard privacy guard: refuse to bundle any personal/private lexicons, userdb, or personal weights
+if find "${HKRIME_ASSETS_DIR}/schemas" "${HKRIME_ASSETS_DIR}/dicts" "${HKRIME_ASSETS_DIR}/assoc" "${HKRIME_ASSETS_DIR}/conv" \
+    -type f \( -iname '*personal*' -o -iname '*private*' -o -iname '*.hkudb' -o -iname '*userdb*' -o -iname '*nlm*' -o -iname '*bilingual*' \) | grep -q .; then
+  echo "ERROR: Refusing to package private/personal files from ${HKRIME_ASSETS_DIR}" >&2
+  exit 1
+fi
 tar -cJf "${BUNDLE_FILE}" -C "${HKRIME_ASSETS_DIR}" "${BUNDLE_ITEMS[@]}"
 
 # Stage runtime files only
