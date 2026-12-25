@@ -17,7 +17,7 @@
 
 ---
 
-**hkrime-ibus** 是 [hkrime](https://github.com/hazukieq/hkrime) 的官方 Linux 桌面端（IBus / GNOME）适配，内置零依赖 C++17 核心引擎 [hkrime-core](https://github.com/hazukieq/hkrime-core)，支持高峰客语、雾凇拼音及任意 `.toml` / `.tsv` 方案，附带 GTK4 首选项、手写面板、符号面板与 GNOME Shell 候选窗主题扩展。
+**hkrime-ibus** 是 [hkrime](https://github.com/hazukieq/hkrime) 的官方 Linux 桌面端（IBus / GNOME）适配，内置零依赖 C++17 核心引擎 [hkrime-core](https://github.com/hazukieq/hkrime-core)，统一打包 [hkrime-builtin-schemas](https://github.com/hazukieq/hkrime-builtin-schemas) 全部 8 套公开方案（遵循 hkrime 方案规范 `.toml` / `.tsv` 与多方案共用词库），附带 GTK4 首选项（含关于/内置 Wiki、自定义配置目录与跨设备无损同步）、手写面板、符号面板、顶栏托盘切换方案与 GNOME Shell 候选窗主题扩展。
 
 ## 快速安装（Ubuntu 24.04 amd64）
 
@@ -29,9 +29,9 @@ gnome-extensions enable hkrime-theme@hazukieq   # 可选：启用 GNOME 候选�
 ibus restart
 ```
 
-打开 **hkrime 首选项**（`hkrime-setup`）→ **引导**，一键部署内置方案并按需下载公开语法模型，然后在系统输入源中添加 **HKRIME** 即可使用（快捷键 `Ctrl + Shift + /` 切换方案）。
+打开 **hkrime 首选项**（`hkrime-setup`）→ **引导**，一键部署内置 8 套方案并从 [hkrime-model](https://github.com/hazukieq/hkrime-model) 按需下载公开语法/精排/手写模型（SHA-256 校验），然后在系统输入源中添加 **HKRIME** 即可使用（快捷键 `Ctrl + Alt + /` 或 `F4` 打开快捷设置菜单，也可在顶栏托盘直接切换方案）。
 
-> 用户数据与日志位于 `~/.config/ibus/hkrime/`。
+> 用户数据与日志默认位于 `~/.config/ibus/hkrime/`，可在首选项「常规 → 目录与跨设备同步」中更换配置目录或绑定共享同步文件夹。
 
 ## 从源码构建
 
@@ -44,6 +44,9 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 cmake --build build -j
 sudo cmake --install build
 ibus restart
+
+# 运行 GTK4 首选项自动化 UI 与配置测试
+xvfb-run -a /usr/bin/python3 script/test-preferences.py
 ```
 
 ## 答疑解惑
@@ -63,8 +66,10 @@ ibus restart
 
 ## 生态与许可
 
-- **Android 端**：[hkrime](https://github.com/hazukieq/hkrime)
+- **Android 端**：[hkrime](https://github.com/hazukieq/hkrime) · **用户 Wiki**：[Hkrime Wiki](https://github.com/hazukieq/Hkrime/wiki)
+- **Windows 桌面端**：[hkrime-win](https://github.com/hazukieq/hkrime-win)
 - **核心引擎**：[hkrime-core](https://github.com/hazukieq/hkrime-core)
+- **公开资源**：[hkrime-builtin-schemas](https://github.com/hazukieq/hkrime-builtin-schemas)（8 套方案） · [hkrime-model](https://github.com/hazukieq/hkrime-model)（公开模型）
 - **方言资料**：[Yulin-gaofeng-hakka](https://github.com/hazukieq/Yulin-gaofeng-hakka)
 - **上游致谢**：衍生自 [ibus-rime](https://github.com/rime/ibus-rime)；应用图标与高峰客语方案作者为 **叶月绘梨依**。
 - **开源协议**：[GPLv3-or-later](LICENSE)

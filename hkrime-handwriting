@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -96,6 +97,37 @@ button.hw-grid-cell:disabled {
     opacity: 0.45;
 }
 """
+
+def _user_data_dir() -> Path:
+    cfg_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    ptr = cfg_home / "ibus" / "hkrime-dir.conf"
+    if ptr.is_file():
+        try:
+            custom = ptr.read_text(encoding="utf-8").strip()
+            if custom:
+                return Path(custom).expanduser()
+        except OSError:
+            pass
+    return cfg_home / "ibus" / "hkrime"
+
+
+def _hw_model_exists() -> bool:
+    candidates = [
+        _user_data_dir() / "models" / "hkhw.bin",
+        Path("/usr/share/hkrime-ibus/models/hkhw.bin"),
+        Path("/usr/share/hkrime-data/models/hkhw.bin"),
+    ]
+    return any(p.is_file() and p.stat().st_size > 1024 for p in candidates)
+
+
+def _open_setup_resources() -> None:
+    for cmd in (["/usr/libexec/hkrime-ibus/hkrime-setup"], ["hkrime-setup"]):
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except OSError:
+            continue
+
 
 _ibus_conn: Gio.DBusConnection | None = None
 
@@ -396,15 +428,51 @@ class HandwritingWindow(Adw.ApplicationWindow):
             grid.attach(btn, idx % 3, idx // 3, 1, 1)
             self._grid_cells.append((btn, ch_lbl, rdg_lbl, idx_lbl))
 
+        # Right pane: Gtk.Stack switching between 3x3 candidate grid and missing-model hint
+        self._right_stack = Gtk.Stack()
+        self._right_stack.set_hexpand(True)
+        self._right_stack.set_vexpand(True)
+        self._right_stack.add_named(grid, "grid")
+
+        missing_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        missing_box.set_valign(Gtk.Align.CENTER)
+        missing_box.set_halign(Gtk.Align.CENTER)
+        missing_box.set_margin_start(12)
+        missing_box.set_margin_end(12)
+        m_title = Gtk.Label(label="未找到手写模型")
+        m_title.add_css_class("title-3")
+        m_desc = Gtk.Label(label="需要 models/hkhw.bin 才能识别手写笔迹")
+        m_desc.add_css_class("dim-label")
+        m_desc.set_wrap(True)
+        m_desc.set_justify(Gtk.Justification.CENTER)
+        m_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        m_btns.set_halign(Gtk.Align.CENTER)
+        dl_btn = Gtk.Button(label="前往首选项下载")
+        dl_btn.add_css_class("suggested-action")
+        dl_btn.connect("clicked", lambda _b: _open_setup_resources())
+        recheck_btn = Gtk.Button(label="重新检测")
+        recheck_btn.connect("clicked", lambda _b: self._refresh_model_status())
+        m_btns.append(dl_btn)
+        m_btns.append(recheck_btn)
+        missing_box.append(m_title)
+        missing_box.append(m_desc)
+        missing_box.append(m_btns)
+        self._right_stack.add_named(missing_box, "missing")
+        self._refresh_model_status()
+
         split.append(left_pane)
         split.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
-        split.append(grid)
+        split.append(self._right_stack)
         toolbar_view.set_content(split)
         self.set_content(toolbar_view)
 
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
+
+    def _refresh_model_status(self) -> None:
+        self._model_ready = _hw_model_exists()
+        self._right_stack.set_visible_child_name("grid" if self._model_ready else "missing")
 
     def _cancel_timer(self):
         if self._preview_timer:
