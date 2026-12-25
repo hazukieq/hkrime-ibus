@@ -56,11 +56,18 @@
 
 .candidate-popup-boxpointer.hkrime-popup .candidate-label {
   font-size: 1.0em;
-  max-width: 156px;
 }
 
-.candidate-popup-boxpointer.hkrime-popup.hkrime-vertical .candidate-label {
-  max-width: 238px;
+.candidate-popup-boxpointer.hkrime-popup .hkrime-marquee-track {
+  spacing: 32px;
+}
+
+.candidate-popup-boxpointer.hkrime-popup .candidate-popup-text {
+  max-width: 536px;
+}
+
+.candidate-popup-boxpointer.hkrime-popup.hkrime-vertical .candidate-popup-text {
+  max-width: 256px;
 }
 
 .candidate-popup-boxpointer.hkrime-popup .candidate-page-button-box {

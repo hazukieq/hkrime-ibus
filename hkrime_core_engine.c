@@ -118,6 +118,8 @@ struct _IBusHkrimeEngine {
   gboolean focused;
   gboolean has_focus_id;
   char active_focus_id[128];
+  char last_focus_id[128];
+  guint focus_out_boundary_timer;
   gboolean disabled;
   gboolean lookup_visible;
   gboolean preedit_visible;
@@ -150,6 +152,7 @@ struct _IBusHkrimeEngine {
 
 #define HKRIME_MAX_CODE_LENGTH 48
 #define HKRIME_LIMIT_NOTICE_MS 1600
+#define HKRIME_FOCUS_DEBOUNCE_MS 120
 
 struct _IBusHkrimeEngineClass {
   IBusEngineClass parent;
@@ -252,6 +255,16 @@ static const char* kQuickMenuThemeIds[8] = {
 static const char* kQuickMenuThemeNames[8] = {
   "苹果浅色", "苹果深色", "暖纸护眼", "樱花浅粉", "抹茶青绿", "经典白蓝", "GitHub", "MD3 主题色"
 };
+
+static const char* resolve_candidate_comment(const HkCandidate* c) {
+  if (!c) return NULL;
+  const char* raw = (c->comment && *c->comment)
+                        ? c->comment
+                        : ((c->reading && *c->reading) ? c->reading : NULL);
+  if (!raw || !*raw) return NULL;
+  if (c->display_text && strcmp(raw, c->display_text) == 0) return NULL;
+  return raw;
+}
 
 static const char* comment_mode_label(gint mode) {
   if (mode == COMMENT_MODE_OFF) return "完全关闭";
@@ -568,6 +581,27 @@ static void ibus_hkrime_update_properties(IBusHkrimeEngine* self, const HkSnapsh
   }
 }
 
+static gchar* truncate_utf8_by_width(const char* s, float max_w) {
+  if (!s || !*s) return g_strdup("");
+  float w = 0.0f;
+  const char* cut = NULL;
+  const float ellipsis_w = 12.0f;
+  for (const char* p = s; *p; p = g_utf8_next_char(p)) {
+    gunichar ch = g_utf8_get_char(p);
+    float cw = (ch < 0x80) ? 8.5f : 15.0f;
+    if (w + cw > max_w - ellipsis_w && !cut) cut = p;
+    w += cw;
+    if (w > max_w) {
+      if (!cut) cut = p;
+      gchar* prefix = g_strndup(s, (gsize)(cut - s));
+      gchar* out = g_strdup_printf("%s\xE2\x80\xA6", prefix);
+      g_free(prefix);
+      return out;
+    }
+  }
+  return g_strdup(s);
+}
+
 static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
   self->menu_open = FALSE;
   if (!self->session) {
@@ -693,7 +727,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     for (guint i = 0; i < shown && i < 9; ++i) {
       const HkCandidate* c = &snap->candidates[self->page_offset + i];
       const char* disp = c->display_text ? c->display_text : "";
-      const char* cmt = (c->comment && *c->comment) ? c->comment : NULL;
+      const char* cmt = resolve_candidate_comment(c);
       float text_w = 0.0f;
       for (const char* p = disp; p && *p; p = g_utf8_next_char(p)) {
         gunichar ch = g_utf8_get_char(p);
@@ -723,10 +757,12 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
 
     for (guint i = 0; i < shown; ++i) {
       const HkCandidate* c = &snap->candidates[self->page_offset + i];
-      const char* disp = c->display_text ? c->display_text : "";
-      const char* cmt = (i < 9 && show_cmt[i] && c->comment && *c->comment)
-                            ? c->comment
-                            : NULL;
+      const char* raw_disp = c->display_text ? c->display_text : "";
+      const char* raw_cmt = resolve_candidate_comment(c);
+      const char* cmt = (i < 9 && show_cmt[i] && raw_cmt) ? raw_cmt : NULL;
+      // Preserve full candidate text so GNOME Shell's GPU Clutter marquee in
+      // hkrime-theme@hazukieq can smoothly scroll overflowing items without jitter.
+      gchar* disp = g_strdup(raw_disp);
       gchar* item = cmt ? g_strdup_printf("%s %s", disp, cmt) : g_strdup(disp);
       IBusText* cand_text = ibus_text_new_from_string(item);
       if (cmt) {
@@ -735,6 +771,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
         ibus_text_append_attribute(cand_text, IBUS_ATTR_TYPE_FOREGROUND,
                                    0x888888, dlen + 1, total);
       }
+      g_free(disp);
       g_free(item);
       ibus_lookup_table_append_candidate(self->table, cand_text);
       gchar label_buf[4];
@@ -1061,12 +1098,46 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
   return FALSE;
 }
 
+static gboolean focus_out_boundary_cb(gpointer user_data) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)user_data;
+  self->focus_out_boundary_timer = 0;
+  if (self->focused) return G_SOURCE_REMOVE;
+  if (self->session) {
+    hk_session_editor_boundary(self->session);
+  }
+  if (g_hk_engine) {
+    hk_engine_flush(g_hk_engine);
+  }
+  self->last_focus_id[0] = '\0';
+  return G_SOURCE_REMOVE;
+}
+
+static void cancel_focus_out_boundary(IBusHkrimeEngine* self) {
+  if (self->focus_out_boundary_timer) {
+    g_source_remove(self->focus_out_boundary_timer);
+    self->focus_out_boundary_timer = 0;
+  }
+}
+
 static void ibus_hkrime_engine_focus_in(IBusEngine* engine) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
   current_engine = self;
   self->focused = TRUE;
-  hkrime_ibus_log("focus", "focus_in id=%s disabled=%d",
-                  self->has_focus_id ? self->active_focus_id : "(none)", (int)self->disabled);
+  const gboolean had_pending_out = (self->focus_out_boundary_timer != 0);
+  cancel_focus_out_boundary(self);
+  const gboolean switched_client =
+      had_pending_out && self->has_focus_id && self->last_focus_id[0] != '\0' &&
+      strcmp(self->last_focus_id, self->active_focus_id) != 0;
+  if (switched_client && self->session) {
+    hk_session_editor_boundary(self->session);
+  }
+  if (self->has_focus_id) {
+    g_strlcpy(self->last_focus_id, self->active_focus_id, sizeof(self->last_focus_id));
+  }
+  hkrime_ibus_log("focus", "focus_in id=%s disabled=%d flicker=%d switched=%d",
+                  self->has_focus_id ? self->active_focus_id : "(none)",
+                  (int)self->disabled, (int)(had_pending_out && !switched_client),
+                  (int)switched_client);
   if (self->disabled) return;
   self->props_initialized = FALSE;
   if (!self->session) ibus_hkrime_create_session(self);
@@ -1086,24 +1157,32 @@ static void ibus_hkrime_engine_focus_out(IBusEngine* engine) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
   hkrime_ibus_log("focus", "focus_out id=%s was_composing=%d",
                   self->has_focus_id ? self->active_focus_id : "(none)", (int)self->is_composing);
+  if (self->has_focus_id) {
+    g_strlcpy(self->last_focus_id, self->active_focus_id, sizeof(self->last_focus_id));
+  }
   self->focused = FALSE;
   self->has_focus_id = FALSE;
   self->active_focus_id[0] = '\0';
   self->auto_private = FALSE;
   self->shift_lone_pending = FALSE;
   self->last_commit_time_us = 0;
-  if (self->session) {
-    hk_session_editor_boundary(self->session);
-  }
-  if (g_hk_engine) {
-    hk_engine_flush(g_hk_engine);
-  }
   self->is_composing = FALSE;
   self->page_offset = 0;
   self->cursor_in_page = 0;
   self->menu_open = FALSE;
   clear_limit_notice(self);
+  if (self->session) {
+    // Clear any uncommitted composing buffer immediately so a quick FocusOut->FocusIn
+    // never resurrects stale preedit/candidates, while preserving preceding_text_ and
+    // undo context until the debounce timer confirms a real focus loss.
+    hk_session_reset(self->session);
+  }
   ibus_hkrime_hide_ui(self);
+  // Debounce editor_boundary + flush so 1ms Wayland focus_out->focus_in flickers
+  // within the same client do not wipe preceding context or thrash disk I/O.
+  cancel_focus_out_boundary(self);
+  self->focus_out_boundary_timer =
+      g_timeout_add(HKRIME_FOCUS_DEBOUNCE_MS, focus_out_boundary_cb, self);
 }
 
 #if IBUS_CHECK_VERSION(1, 5, 29)
@@ -1190,6 +1269,7 @@ static void ibus_hkrime_engine_disable(IBusEngine* engine) {
   self->shift_lone_pending = FALSE;
   self->page_offset = 0;
   self->cursor_in_page = 0;
+  cancel_focus_out_boundary(self);
   clear_limit_notice(self);
   if (self->session) {
     hk_session_editor_boundary(self->session);
@@ -1385,6 +1465,7 @@ static void ibus_hkrime_engine_init(IBusHkrimeEngine* self) {
 
 static void ibus_hkrime_engine_destroy(IBusHkrimeEngine* self) {
   if (current_engine == self) current_engine = NULL;
+  cancel_focus_out_boundary(self);
   clear_limit_notice(self);
   if (self->session) {
     hk_session_destroy(self->session);

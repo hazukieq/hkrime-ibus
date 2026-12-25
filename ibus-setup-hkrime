@@ -510,12 +510,14 @@ def segmented(options, current, on_change) -> Gtk.Box:
     return picker
 
 
-def sample_menu(words: str, horizontal=True, numbered=True) -> Gtk.Box:
+def sample_menu(words: str, horizontal=True, numbered=True, comment: str = "") -> Gtk.Box:
     menu = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL if horizontal
                    else Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
     menu.add_css_class("sample-menu")
     for i, word in enumerate(words):
         text = f"{(i + 1) % 10}  {word}" if numbered else word
+        if comment:
+            text = f"{text}  {comment}"
         label = Gtk.Label(label=text)
         if i == 0:
             label.add_css_class("chosen")
@@ -1125,7 +1127,11 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         text.append(line)
         demo.append(text)
 
-        menu = sample_menu(words[:self._page_size], horizontal)
+        comment_mode = read_str(self._patch, "peripheral/comment_mode", "auto")
+        show_cmt = comment_mode == "show" or (
+            comment_mode == "auto" and (not horizontal or self._page_size <= 5)
+        )
+        menu = sample_menu(words[:self._page_size], horizontal, comment="yun" if show_cmt else "")
         menu.add_css_class("current")
         menu.set_halign(Gtk.Align.START)
         if not inline or not composition:
@@ -1939,13 +1945,15 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         page.add(appearance)
         palette = Adw.PreferencesGroup(title="候选窗配色", description="支持 themes/*.json 自定义主题实时热载入")
         page.add(palette)
-        hdr_btns = Gtk.Box(spacing=6)
+        hdr_btns = Gtk.Box(spacing=6, valign=Gtk.Align.END)
         open_themes = Gtk.Button(label="主题目录")
         open_themes.add_css_class("flat")
+        open_themes.add_css_class("group-action")
         open_themes.connect("clicked", self._on_open_themes_dir)
         hdr_btns.append(open_themes)
         self._extension_link = Gtk.Button(label="前往引导启用扩展")
         self._extension_link.add_css_class("flat")
+        self._extension_link.add_css_class("group-action")
         self._extension_link.connect("clicked", lambda _: self._nav.select_row(self._page_rows["resources"]))
         hdr_btns.append(self._extension_link)
         palette.set_header_suffix(hdr_btns)

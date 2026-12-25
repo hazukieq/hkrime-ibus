@@ -84,6 +84,27 @@ static void ibus_disconnect_cb(IBusBus* bus, gpointer user_data) {
   ibus_quit();
 }
 
+static IBusEngine* create_engine_cb(IBusFactory* factory,
+                                    const gchar* engine_name,
+                                    gpointer user_data) {
+  (void)factory;
+  IBusBus* bus = (IBusBus*)user_data;
+  if (!engine_name || strcmp(engine_name, "hkrime") != 0) return NULL;
+  static guint engine_seq = 0;
+  gchar* path = g_strdup_printf("/org/freedesktop/IBus/Engine/hkrime/%u", ++engine_seq);
+  IBusEngine* engine = (IBusEngine*)g_object_new(
+      IBUS_TYPE_HKRIME_ENGINE,
+      "engine-name", engine_name,
+      "object-path", path,
+      "connection", ibus_bus_get_connection(bus),
+#if IBUS_CHECK_VERSION(1, 5, 29)
+      "has-focus-id", TRUE,
+#endif
+      NULL);
+  g_free(path);
+  return engine;
+}
+
 static void hkrime_with_ibus(void) {
   ibus_init();
   IBusBus* bus = ibus_bus_new();
@@ -99,7 +120,11 @@ static void hkrime_with_ibus(void) {
   IBusFactory* factory = ibus_factory_new(ibus_bus_get_connection(bus));
   g_object_ref_sink(factory);
 
+#if IBUS_CHECK_VERSION(1, 5, 29)
+  g_signal_connect(factory, "create-engine", G_CALLBACK(create_engine_cb), bus);
+#else
   ibus_factory_add_engine(factory, "hkrime", IBUS_TYPE_HKRIME_ENGINE);
+#endif
   if (!ibus_bus_request_name(bus, "im.hkrime.Hkrime", 0)) {
     g_error("error requesting bus name");
     exit(1);

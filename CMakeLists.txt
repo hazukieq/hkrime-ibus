@@ -61,6 +61,14 @@ target_link_libraries(ibus-engine-hkrime
   pthread
 )
 
+add_executable(ibus_hkrime_stress
+  tests/ibus_stress_test.cc
+)
+target_link_libraries(ibus_hkrime_stress
+  hkrime_core
+  pthread
+)
+
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/hkrime.xml.in"
   "${CMAKE_CURRENT_BINARY_DIR}/hkrime.xml"
