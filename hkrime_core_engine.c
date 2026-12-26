@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <time.h>
 #include <ibus.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include "hkrime/core_c_api.h"
 #include "hkrime_core_config.h"
 #include "hkrime_engine.h"
@@ -62,7 +65,6 @@ static void hkrime_ibus_log(const char* tag, const char* fmt, ...) {
 extern HkEngine* g_hk_engine;
 extern HkHandwriting* ibus_hkrime_get_handwriting(void);
 #include "hkrime_core_config.h"
-extern void ibus_hkrime_start(gboolean full_check);
 
 static gchar* g_pending_hw_commit = NULL;
 static gint64 g_pending_hw_commit_time_us = 0;
@@ -1211,6 +1213,14 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
 }
 
 static volatile gint g_async_flush_running = 0;
+static GThread* flush_thread = NULL;
+
+void ibus_hkrime_finish_flush(void) {
+  if (flush_thread) {
+    g_thread_join(flush_thread);
+    flush_thread = NULL;
+  }
+}
 
 static gpointer async_engine_flush_thread(gpointer data) {
   HkEngine* eng = (HkEngine*)data;
@@ -1227,12 +1237,8 @@ static gboolean focus_out_boundary_cb(gpointer user_data) {
     hk_session_editor_boundary(self->session);
   }
   if (g_hk_engine && g_atomic_int_compare_and_exchange(&g_async_flush_running, 0, 1)) {
-    GThread* th = g_thread_new("hkrime-flush", async_engine_flush_thread, g_hk_engine);
-    if (th) {
-      g_thread_unref(th);
-    } else {
-      g_atomic_int_set(&g_async_flush_running, 0);
-    }
+    ibus_hkrime_finish_flush();
+    flush_thread = g_thread_new("hkrime-flush", async_engine_flush_thread, g_hk_engine);
   }
   self->last_focus_id[0] = '\0';
   return G_SOURCE_REMOVE;
@@ -1473,6 +1479,109 @@ static void ibus_hkrime_engine_candidate_clicked(IBusEngine* engine,
                   (double)(t2_us - t0_us) / 1000.0);
 }
 
+static gboolean deploy_pending = FALSE;
+
+static void destroy_staged_engine(gpointer data) {
+  hk_engine_destroy(data);
+}
+
+static void prepare_worker(GTask* task, gpointer source, gpointer dir, GCancellable* cancel) {
+  (void)source;
+  (void)cancel;
+  GError* error = NULL;
+  HkEngine* next = ibus_hkrime_prepare_engine(dir, TRUE, &error);
+  if (next) g_task_return_pointer(task, next, destroy_staged_engine);
+  else g_task_return_error(task, error);
+}
+
+// Only the GLib main loop touches existing sessions. The worker has prepared
+// metadata and files, but has not read user dictionaries or learning caches.
+static gboolean publish_when_idle(gpointer data) {
+  HkEngine* next = data;
+  if (g_atomic_int_get(&g_async_flush_running)) return G_SOURCE_CONTINUE;
+  for (guint i = 0; g_active_engines && i < g_active_engines->len; ++i) {
+    IBusHkrimeEngine* eng = g_ptr_array_index(g_active_engines, i);
+    if (eng->is_composing || eng->menu_open) return G_SOURCE_CONTINUE;
+  }
+  ibus_hkrime_finish_flush();
+  HkEngine* old = g_hk_engine;
+  gboolean ok = !old || hk_engine_flush(old);
+  const guint count = g_active_engines ? g_active_engines->len : 0;
+  HkSession** staged = g_new0(HkSession*, count);
+  if (ok) {
+    g_hk_engine = next;
+    ibus_hkrime_load_settings();
+    // Preflight every active target before detaching a single old session.
+    for (guint i = 0; g_active_engines && i < g_active_engines->len; ++i) {
+      IBusHkrimeEngine* eng = g_ptr_array_index(g_active_engines, i);
+      const char* target = hkrime_schema_enabled(eng->current_schema)
+          ? eng->current_schema : g_hkrime_default_schema;
+      staged[i] = *target ? hk_session_create(next, target) : NULL;
+      if (!staged[i]) { ok = FALSE; break; }
+      hkrime_apply_preferences(staged[i], target);
+    }
+    if (!ok) {
+      g_hk_engine = old;
+      ibus_hkrime_load_settings();
+    }
+  }
+  if (ok) {
+    for (guint i = 0; g_active_engines && i < g_active_engines->len; ++i) {
+      IBusHkrimeEngine* eng = g_ptr_array_index(g_active_engines, i);
+      uint32_t ascii = eng->session ? hk_session_get_flags(eng->session) & HK_FLAG_ASCII_MODE : 0;
+      hk_session_destroy(eng->session);
+      eng->session = staged[i];
+      if (!hkrime_schema_enabled(eng->current_schema))
+        g_strlcpy(eng->current_schema, g_hkrime_default_schema, sizeof(eng->current_schema));
+      eng->page_offset = 0;
+      eng->cursor_in_page = 0;
+      uint32_t priv = (eng->auto_private || eng->manual_private) ? HK_FLAG_PRIVATE_MODE : 0;
+      hk_session_set_flags(eng->session, HK_FLAG_PRIVATE_MODE | HK_FLAG_ASCII_MODE, priv | ascii);
+      eng->props_initialized = FALSE;
+      eng->last_commit_time_us = 0;
+      if (eng->focused && !eng->disabled) ibus_hkrime_engine_update(eng);
+    }
+    hk_engine_destroy(old);
+  } else {
+    for (guint i = 0; i < count; ++i) hk_session_destroy(staged[i]);
+    hk_engine_destroy(next);
+  }
+  g_free(staged);
+#ifdef __GLIBC__
+  // The two generations overlap only at publication. Release old arena pages
+  // once per maintenance operation, never in the keystroke/focus path.
+  malloc_trim(0);
+#endif
+  deploy_pending = FALSE;
+  ibus_hkrime_notify(ok ? HKRIME_UPDATE_SUCCESS : HKRIME_UPDATE_FAILURE);
+  return G_SOURCE_REMOVE;
+}
+
+static void prepared_cb(GObject* source, GAsyncResult* result, gpointer data) {
+  (void)source;
+  (void)data;
+  GError* error = NULL;
+  HkEngine* next = g_task_propagate_pointer(G_TASK(result), &error);
+  if (!next) {
+    g_warning("Dictionary maintenance failed: %s", error->message);
+    g_clear_error(&error);
+    deploy_pending = FALSE;
+    ibus_hkrime_notify(HKRIME_UPDATE_FAILURE);
+    return;
+  }
+  g_timeout_add(100, publish_when_idle, next);
+}
+
+static void request_redeploy(void) {
+  if (deploy_pending) return;
+  deploy_pending = TRUE;
+  ibus_hkrime_notify(HKRIME_UPDATE_START);
+  GTask* task = g_task_new(NULL, NULL, prepared_cb, NULL);
+  g_task_set_task_data(task, g_strdup(hkrime_user_data_dir()), g_free);
+  g_task_run_in_thread(task, prepare_worker);
+  g_object_unref(task);
+}
+
 static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
                                                const gchar* prop_name,
                                                guint prop_state) {
@@ -1539,30 +1648,7 @@ static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
   } else if (!g_strcmp0(prop_name, "Preferences")) {
     spawn_setup_window();
   } else if (!g_strcmp0(prop_name, "deploy")) {
-    // Destroy ALL live engine sessions so hk_engine_deploy sees engine.use_count() == 1
-    if (g_active_engines) {
-      for (guint i = 0; i < g_active_engines->len; ++i) {
-        IBusHkrimeEngine* eng = (IBusHkrimeEngine*)g_ptr_array_index(g_active_engines, i);
-        if (eng && eng->session) {
-          hk_session_destroy(eng->session);
-          eng->session = NULL;
-        }
-      }
-    } else if (self->session) {
-      hk_session_destroy(self->session);
-      self->session = NULL;
-    }
-    ibus_hkrime_hide_ui(self);
-    ibus_hkrime_start(TRUE);
-    if (g_active_engines) {
-      for (guint i = 0; i < g_active_engines->len; ++i) {
-        IBusHkrimeEngine* eng = (IBusHkrimeEngine*)g_ptr_array_index(g_active_engines, i);
-        if (eng) ibus_hkrime_create_session(eng);
-      }
-    } else {
-      ibus_hkrime_create_session(self);
-    }
-    ibus_hkrime_engine_update(self);
+    request_redeploy();
   } else if (!g_strcmp0(prop_name, "sync")) {
     if (g_hk_engine) {
       gboolean ok = FALSE;

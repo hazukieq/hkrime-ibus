@@ -33,6 +33,18 @@ ibus restart
 
 > 用户数据与日志默认位于 `~/.config/ibus/hkrime/`，可在首选项「常规 → 目录与跨设备同步」中更换配置目录或绑定共享同步文件夹。
 
+## 内存与重新部署
+
+启动时由独立进程增量准备并校验已安装词典。常驻 IBus 引擎只在方案首次使用时激活词典、分词器和关联模型，已激活资源保留到重新部署或退出。同一代共享同一份词典映射和 KenLM 文件。切换过的方案仍可能增加常驻内存。
+
+菜单重新部署通过后台任务启动独立编译进程。旧会话继续接收按键，组合、菜单和后台刷盘结束后再发布；发布前先刷盘并为全部活动客户端建立新会话。失败保留旧会话。构建期间重复点击会合并。首次启动仍需等待增量准备，首次切换需要打开并检查对应词典。
+
+在独立 D-Bus、IBus 与临时配置目录验证延迟加载、组合中重部署、连续重建内存和缺词典失败回退。需要 PyGObject、ibus-daemon 和公开方案仓库。
+
+```sh
+ROUNDS=10 /usr/bin/python3 tests/ibus_deployment.py build/ibus-engine-hkrime ../hkrime-builtin-schemas
+```
+
 ## 从源码构建
 
 依赖：`cmake >= 3.18`、C++17 编译器、`libibus-1.0-dev`、`python3-gi`、`gir1.2-gtk-4.0`、`gir1.2-adw-1` 以及 [hkrime-core](https://github.com/hazukieq/hkrime-core) 源码。

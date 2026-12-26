@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <glib.h>
 #include <glib-object.h>
 #include <glib/gstdio.h>
@@ -42,31 +45,48 @@ HkHandwriting* ibus_hkrime_get_handwriting(void) {
   return g_hk_hw;
 }
 
-void ibus_hkrime_start(gboolean full_check) {
-  if (!g_user_data_dir) {
-    g_user_data_dir = build_ibus_hkrime_user_data_dir();
-    if (!g_file_test(g_user_data_dir, G_FILE_TEST_IS_DIR)) {
-      g_mkdir_with_parents(g_user_data_dir, 0700);
-    }
+// A short-lived process owns the builder heap. It never opens learning data.
+static int prepare_dictionaries(const gchar* dir, gboolean force) {
+  if (g_mkdir_with_parents(dir, 0700) != 0) return EXIT_FAILURE;
+  gchar* path = g_build_filename(dir, ".build.lock", NULL);
+  int fd = g_open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  g_free(path);
+  if (fd < 0) return EXIT_FAILURE;
+  gboolean ok = flock(fd, LOCK_EX) == 0 && hk_prepare_dictionaries(dir, dir, force);
+  close(fd);
+  return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+HkEngine* ibus_hkrime_prepare_engine(const gchar* dir, gboolean force, GError** error) {
+  GSubprocess* child = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, error, "/proc/self/exe",
+                                       force ? "--rebuild-dicts" : "--prepare-dicts", dir, NULL);
+  if (!child) return NULL;
+  gboolean ok = g_subprocess_wait_check(child, NULL, error);
+  g_object_unref(child);
+  if (!ok) return NULL;
+  HkEngine* next = hk_engine_create(dir, dir);
+  if (!next || !hk_engine_open_prepared(next, NULL)) {
+    hk_engine_destroy(next);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Failed to read prepared catalog");
+    return NULL;
   }
+  return next;
+}
+
+static void ibus_hkrime_start(void) {
+  g_user_data_dir = build_ibus_hkrime_user_data_dir();
+  GError* error = NULL;
+  g_hk_engine = ibus_hkrime_prepare_engine(g_user_data_dir, FALSE, &error);
   if (!g_hk_engine) {
-    g_hk_engine = hk_engine_create(g_user_data_dir, g_user_data_dir);
+    g_warning("hkrime-core startup failed: %s", error->message);
+    g_clear_error(&error);
+    return;
   }
-  if (g_hk_engine) {
-    if (full_check) ibus_hkrime_notify(HKRIME_UPDATE_START);
-    gboolean ok = hk_engine_deploy(g_hk_engine, full_check ? true : false);
-    if (full_check) {
-      ibus_hkrime_notify(ok ? HKRIME_UPDATE_SUCCESS : HKRIME_UPDATE_FAILURE);
-    }
-    if (ok) {
-      ibus_hkrime_load_settings();
-    } else {
-      g_warning("hkrime-core deploy failed");
-    }
-  }
+  ibus_hkrime_load_settings();
 }
 
 void ibus_hkrime_stop(void) {
+  ibus_hkrime_finish_flush();
   if (g_hk_hw) {
     hk_hw_close(g_hk_hw);
     g_hk_hw = NULL;
@@ -131,7 +151,7 @@ static void hkrime_with_ibus(void) {
     exit(1);
   }
 
-  ibus_hkrime_start(FALSE);
+  ibus_hkrime_start();
   ibus_hkrime_register_schemas(ibus_bus_get_connection(bus));
   ibus_main();
 
@@ -147,8 +167,10 @@ static void sigterm_cb(int sig) {
 }
 
 int main(gint argc, gchar** argv) {
-  (void)argc;
-  (void)argv;
+  if (argc == 3 && (g_str_equal(argv[1], "--prepare-dicts") ||
+                    g_str_equal(argv[1], "--rebuild-dicts"))) {
+    return prepare_dictionaries(argv[2], g_str_equal(argv[1], "--rebuild-dicts"));
+  }
   signal(SIGTERM, sigterm_cb);
   signal(SIGINT, sigterm_cb);
   hk_set_log_level(2);  // WARN
