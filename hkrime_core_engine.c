@@ -164,6 +164,8 @@ struct _IBusHkrimeEngineClass {
 static IBusHkrimeEngine* current_engine = NULL;
 static GPtrArray* g_active_engines = NULL;
 static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self);
+static void request_redeploy(void);
+static void refresh_idle_trim_schedule(gboolean trim_excess_now);
 
 static gboolean flush_pending_hw_commit_cb(gpointer user_data) {
   g_pending_hw_timer = 0;
@@ -442,6 +444,9 @@ static void activate_quick_menu_item(IBusHkrimeEngine* self, guint idx, gboolean
         hkrime_remember_schema(sid);
         self->page_offset = 0;
         self->cursor_in_page = 0;
+        refresh_idle_trim_schedule(TRUE);
+      } else {
+        request_redeploy();
       }
     }
     ibus_hkrime_engine_update(self);
@@ -533,6 +538,7 @@ static void ibus_hkrime_create_session(IBusHkrimeEngine* self) {
   if (self->session) {
     hk_session_destroy(self->session);
     self->session = NULL;
+    refresh_idle_trim_schedule(TRUE);
   }
   const char* target = hkrime_schema_enabled(self->current_schema)
       ? self->current_schema : g_hkrime_default_schema;
@@ -542,6 +548,7 @@ static void ibus_hkrime_create_session(IBusHkrimeEngine* self) {
     if (target != self->current_schema)
       g_strlcpy(self->current_schema, target, sizeof(self->current_schema));
     hkrime_apply_preferences(self->session, target);
+    refresh_idle_trim_schedule(FALSE);
   }
   self->page_offset = 0;
   self->cursor_in_page = 0;
@@ -1237,7 +1244,8 @@ static gboolean focus_out_boundary_cb(gpointer user_data) {
     hk_session_editor_boundary(self->session);
   }
   if (g_hk_engine && g_atomic_int_compare_and_exchange(&g_async_flush_running, 0, 1)) {
-    ibus_hkrime_finish_flush();
+    ibus_hkrime_cancel_idle_trim();
+  ibus_hkrime_finish_flush();
     flush_thread = g_thread_new("hkrime-flush", async_engine_flush_thread, g_hk_engine);
   }
   self->last_focus_id[0] = '\0';
@@ -1282,6 +1290,9 @@ static void ibus_hkrime_engine_focus_in(IBusEngine* engine) {
         g_strlcpy(self->current_schema, g_hkrime_default_schema, sizeof(self->current_schema));
         self->page_offset = 0;
         self->cursor_in_page = 0;
+        refresh_idle_trim_schedule(TRUE);
+      } else {
+        request_redeploy();
       }
     }
     // Keep persistent prefs (traditional / emoji / english_mix / etc.) in sync across engine instances
@@ -1480,6 +1491,76 @@ static void ibus_hkrime_engine_candidate_clicked(IBusEngine* engine,
 }
 
 static gboolean deploy_pending = FALSE;
+static guint g_idle_trim_timer = 0;
+
+void ibus_hkrime_cancel_idle_trim(void) {
+  if (g_idle_trim_timer) {
+    g_source_remove(g_idle_trim_timer);
+    g_idle_trim_timer = 0;
+  }
+}
+
+static void schedule_idle_trim_delay(uint64_t delay_ms);
+
+static gboolean idle_trim_cb(gpointer user_data) {
+  (void)user_data;
+  g_idle_trim_timer = 0;
+  if (!g_hk_engine) return G_SOURCE_REMOVE;
+  // Defer eviction while async flush or engine deployment is in flight.
+  if (g_atomic_int_get(&g_async_flush_running) || deploy_pending) {
+    schedule_idle_trim_delay(500);
+    return G_SOURCE_REMOVE;
+  }
+  HkTrimResult tr = {0};
+  if (hk_engine_trim_idle(g_hk_engine, false, &tr)) {
+    hkrime_ibus_log("evict",
+                    "released=%u unmapped_dicts=%u unloaded_models=%u active=%u idle=%u next_ms=%llu",
+                    tr.released_cache_refs, tr.unmapped_dicts, tr.unloaded_models,
+                    tr.still_referenced, tr.remaining_idle,
+                    (unsigned long long)tr.next_trim_delay_ms);
+  }
+  if (tr.next_trim_delay_ms > 0) {
+    schedule_idle_trim_delay(tr.next_trim_delay_ms);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void schedule_idle_trim_delay(uint64_t delay_ms) {
+  ibus_hkrime_cancel_idle_trim();
+  if (delay_ms == 0 || !g_hk_engine) return;
+  guint ms = (delay_ms > (uint64_t)G_MAXUINT) ? G_MAXUINT : (guint)delay_ms;
+  g_idle_trim_timer = g_timeout_add(ms, idle_trim_cb, NULL);
+}
+
+static void refresh_idle_trim_schedule(gboolean trim_excess_now) {
+  if (!g_hk_engine) {
+    ibus_hkrime_cancel_idle_trim();
+    return;
+  }
+  if (g_atomic_int_get(&g_async_flush_running) || deploy_pending) {
+    HkResourceStats st = {0};
+    if (hk_engine_resource_stats(g_hk_engine, &st) && st.next_trim_delay_ms > 0) {
+      schedule_idle_trim_delay(500);
+    }
+    return;
+  }
+  if (trim_excess_now) {
+    HkTrimResult tr = {0};
+    if (hk_engine_trim_idle(g_hk_engine, false, &tr)) {
+      hkrime_ibus_log("evict",
+                      "released=%u unmapped_dicts=%u unloaded_models=%u active=%u idle=%u next_ms=%llu",
+                      tr.released_cache_refs, tr.unmapped_dicts, tr.unloaded_models,
+                      tr.still_referenced, tr.remaining_idle,
+                      (unsigned long long)tr.next_trim_delay_ms);
+    }
+    schedule_idle_trim_delay(tr.next_trim_delay_ms);
+  } else {
+    HkResourceStats st = {0};
+    if (hk_engine_resource_stats(g_hk_engine, &st)) {
+      schedule_idle_trim_delay(st.next_trim_delay_ms);
+    }
+  }
+}
 
 static void destroy_staged_engine(gpointer data) {
   hk_engine_destroy(data);
@@ -1503,6 +1584,7 @@ static gboolean publish_when_idle(gpointer data) {
     IBusHkrimeEngine* eng = g_ptr_array_index(g_active_engines, i);
     if (eng->is_composing || eng->menu_open) return G_SOURCE_CONTINUE;
   }
+  ibus_hkrime_cancel_idle_trim();
   ibus_hkrime_finish_flush();
   HkEngine* old = g_hk_engine;
   gboolean ok = !old || hk_engine_flush(old);
@@ -1553,6 +1635,7 @@ static gboolean publish_when_idle(gpointer data) {
   malloc_trim(0);
 #endif
   deploy_pending = FALSE;
+  refresh_idle_trim_schedule(FALSE);
   ibus_hkrime_notify(ok ? HKRIME_UPDATE_SUCCESS : HKRIME_UPDATE_FAILURE);
   return G_SOURCE_REMOVE;
 }
@@ -1599,6 +1682,9 @@ static void ibus_hkrime_engine_property_activate(IBusEngine* engine,
         hkrime_remember_schema(sid);
         self->page_offset = 0;
         self->cursor_in_page = 0;
+        refresh_idle_trim_schedule(TRUE);
+      } else {
+        request_redeploy();
       }
     }
     self->props_initialized = FALSE;
@@ -1769,6 +1855,7 @@ static void ibus_hkrime_engine_destroy(IBusHkrimeEngine* self) {
   if (self->session) {
     hk_session_destroy(self->session);
     self->session = NULL;
+    refresh_idle_trim_schedule(TRUE);
   }
   if (self->table) {
     g_object_unref(self->table);
@@ -1966,6 +2053,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
     }
     if (strcmp(self->current_schema, id) != 0) {
       if (!hk_session_select_schema(self->session, id)) {
+        request_redeploy();
         g_dbus_method_invocation_return_error_literal(call, G_IO_ERROR, G_IO_ERROR_FAILED,
                                                       "切换方案失败");
         return;
@@ -1975,6 +2063,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
       hkrime_remember_schema(id);
       self->page_offset = 0;
       self->cursor_in_page = 0;
+      refresh_idle_trim_schedule(TRUE);
       ibus_hkrime_hide_ui(self);
       ibus_hkrime_engine_update(self);
     }

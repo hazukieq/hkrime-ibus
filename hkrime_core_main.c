@@ -57,6 +57,33 @@ static int prepare_dictionaries(const gchar* dir, gboolean force) {
   return ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
+static void apply_idle_eviction_policy(HkEngine* eng) {
+  if (!eng) return;
+  HkIdleEvictionConfig cfg = {
+    .enabled = true,
+    .max_idle_schemas = 1u,
+    .idle_ttl_ms = 60000u,
+  };
+  const gchar* env_en = g_getenv("HKRIME_IDLE_EVICTION");
+  if (env_en && (*env_en == '0' || g_ascii_strcasecmp(env_en, "false") == 0 ||
+                 g_ascii_strcasecmp(env_en, "off") == 0)) {
+    cfg.enabled = false;
+  }
+  const gchar* env_max = g_getenv("HKRIME_MAX_IDLE_SCHEMAS");
+  if (env_max && *env_max) {
+    char* end = NULL;
+    unsigned long v = strtoul(env_max, &end, 10);
+    if (end && *end == '\0' && v <= 64ul) cfg.max_idle_schemas = (uint32_t)v;
+  }
+  const gchar* env_ttl = g_getenv("HKRIME_IDLE_TTL_MS");
+  if (env_ttl && *env_ttl) {
+    char* end = NULL;
+    unsigned long long v = strtoull(env_ttl, &end, 10);
+    if (end && *end == '\0') cfg.idle_ttl_ms = (uint64_t)v;
+  }
+  hk_engine_set_idle_eviction(eng, &cfg);
+}
+
 HkEngine* ibus_hkrime_prepare_engine(const gchar* dir, gboolean force, GError** error) {
   GSubprocess* child = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, error, "/proc/self/exe",
                                        force ? "--rebuild-dicts" : "--prepare-dicts", dir, NULL);
@@ -65,7 +92,12 @@ HkEngine* ibus_hkrime_prepare_engine(const gchar* dir, gboolean force, GError** 
   g_object_unref(child);
   if (!ok) return NULL;
   HkEngine* next = hk_engine_create(dir, dir);
-  if (!next || !hk_engine_open_prepared(next, NULL)) {
+  if (!next) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Failed to create engine");
+    return NULL;
+  }
+  apply_idle_eviction_policy(next);
+  if (!hk_engine_open_prepared(next, NULL)) {
     hk_engine_destroy(next);
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Failed to read prepared catalog");
     return NULL;
@@ -86,6 +118,7 @@ static void ibus_hkrime_start(void) {
 }
 
 void ibus_hkrime_stop(void) {
+  ibus_hkrime_cancel_idle_trim();
   ibus_hkrime_finish_flush();
   if (g_hk_hw) {
     hk_hw_close(g_hk_hw);
