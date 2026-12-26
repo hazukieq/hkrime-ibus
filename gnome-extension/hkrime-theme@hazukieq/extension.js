@@ -90,6 +90,17 @@ export default class HkrimeThemeExtension extends Extension {
         ];
 
         this._manager = IBusManager.getIBusManager();
+        if (this._manager) {
+            this._signals.push([
+                this._manager,
+                this._manager.connect('ready', (_mgr, ready) => {
+                    if (ready) {
+                        this._popup = this._manager?._candidatePopup ?? this._popup;
+                        this._apply();
+                    }
+                }),
+            ]);
+        }
         this._popup = this._manager?._candidatePopup;
         this._installPositionStabilizer();
         this._installHeaderPageBadge();
@@ -628,12 +639,30 @@ export default class HkrimeThemeExtension extends Extension {
         }
     }
 
+    _trackBrandDestroy(actor, onDestroy) {
+        const entry = [actor, 0];
+        entry[1] = actor.connect('destroy', () => {
+            entry[1] = 0;
+            const list = this._brandDestroySignals;
+            if (list) {
+                const idx = list.indexOf(entry);
+                if (idx >= 0)
+                    list.splice(idx, 1);
+            }
+            onDestroy();
+        });
+        this._brandDestroySignals.push(entry);
+    }
+
     _clearPanelBrandActors() {
         if (this._brandDestroySignals) {
-            for (const [obj, id] of this._brandDestroySignals) {
-                try { obj.disconnect(id); } catch (_) {}
-            }
+            const entries = this._brandDestroySignals;
             this._brandDestroySignals = [];
+            for (const [obj, id] of entries) {
+                if (id) {
+                    try { obj.disconnect(id); } catch (_) {}
+                }
+            }
         }
         const panelIcon = this._panelIcon;
         this._panelIcon = null;
@@ -709,21 +738,21 @@ export default class HkrimeThemeExtension extends Extension {
                     if (txt && txt.includes('Rime')) {
                         this._brandedMenuLabel = menuItem.label;
                         this._originalMenuText = txt;
-                        this._brandDestroySignals.push([menuItem.label, menuItem.label.connect('destroy', () => {
+                        this._trackBrandDestroy(menuItem.label, () => {
                             if (this._brandedMenuLabel === menuItem.label) {
                                 this._brandedMenuLabel = null;
                                 this._originalMenuText = null;
                             }
-                        })]);
+                        });
                         menuItem.label.set_text(txt.replace(/\bRime\b/g, 'HKRIME'));
                     }
                 }
                 if (menuItem.indicator) {
                     this._brandedMenuIndicator = menuItem.indicator;
-                    this._brandDestroySignals.push([menuItem.indicator, menuItem.indicator.connect('destroy', () => {
+                    this._trackBrandDestroy(menuItem.indicator, () => {
                         if (this._brandedMenuIndicator === menuItem.indicator)
                             this._brandedMenuIndicator = null;
-                    })]);
+                    });
                     menuItem.indicator.hide();
                     this._menuIcon = new St.Icon({
                         gicon: this._symbolicGicon,
@@ -731,10 +760,10 @@ export default class HkrimeThemeExtension extends Extension {
                         style_class: 'popup-menu-icon',
                     });
                     const createdMenuIcon = this._menuIcon;
-                    this._brandDestroySignals.push([createdMenuIcon, createdMenuIcon.connect('destroy', () => {
+                    this._trackBrandDestroy(createdMenuIcon, () => {
                         if (this._menuIcon === createdMenuIcon)
                             this._menuIcon = null;
-                    })]);
+                    });
                     menuItem.add_child(createdMenuIcon);
                 }
             }
@@ -744,10 +773,10 @@ export default class HkrimeThemeExtension extends Extension {
             const indicatorLabel = kb._indicatorLabels?.[rimeIndex];
             if (isRimeActive && indicatorLabel && kb._container) {
                 this._brandedLabel = indicatorLabel;
-                this._brandDestroySignals.push([indicatorLabel, indicatorLabel.connect('destroy', () => {
+                this._trackBrandDestroy(indicatorLabel, () => {
                     if (this._brandedLabel === indicatorLabel)
                         this._brandedLabel = null;
-                })]);
+                });
                 indicatorLabel.hide();
                 this._panelIcon = new St.Icon({
                     gicon: this._symbolicGicon,
@@ -755,10 +784,10 @@ export default class HkrimeThemeExtension extends Extension {
                     style_class: 'system-status-icon',
                 });
                 const createdPanelIcon = this._panelIcon;
-                this._brandDestroySignals.push([createdPanelIcon, createdPanelIcon.connect('destroy', () => {
+                this._trackBrandDestroy(createdPanelIcon, () => {
                     if (this._panelIcon === createdPanelIcon)
                         this._panelIcon = null;
-                })]);
+                });
                 kb._container.add_child(createdPanelIcon);
             }
         } catch (e) {

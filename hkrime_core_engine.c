@@ -1069,13 +1069,15 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     const gboolean is_vertical =
         (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_HORIZONTAL);
 
-    // Keep '[' and ']' free for Chinese bracket punctuation candidates (2.A),
-    // aligned with Android HardwareKeyboardController (PageUp/PageDown, -/=, arrows).
+    // Aligned with Android HardwareKeyboardController & Windows hkrime-win:
+    // PageUp/PageDown, -/=, [/], and arrows turn pages while composing (never interrupt with 【】).
     gboolean want_next_page =
         (keyval == IBUS_KEY_Page_Down || keyval == IBUS_KEY_equal ||
+         keyval == IBUS_KEY_bracketright ||
          (is_vertical ? (keyval == IBUS_KEY_Right) : (keyval == IBUS_KEY_Down)));
     gboolean want_prev_page =
         (keyval == IBUS_KEY_Page_Up || keyval == IBUS_KEY_minus ||
+         keyval == IBUS_KEY_bracketleft ||
          (is_vertical ? (keyval == IBUS_KEY_Left) : (keyval == IBUS_KEY_Up)));
     gboolean want_next_cand =
         is_vertical ? (keyval == IBUS_KEY_Down) : (keyval == IBUS_KEY_Right);
@@ -1208,6 +1210,15 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
   return FALSE;
 }
 
+static volatile gint g_async_flush_running = 0;
+
+static gpointer async_engine_flush_thread(gpointer data) {
+  HkEngine* eng = (HkEngine*)data;
+  if (eng) hk_engine_flush(eng);
+  g_atomic_int_set(&g_async_flush_running, 0);
+  return NULL;
+}
+
 static gboolean focus_out_boundary_cb(gpointer user_data) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)user_data;
   self->focus_out_boundary_timer = 0;
@@ -1215,8 +1226,13 @@ static gboolean focus_out_boundary_cb(gpointer user_data) {
   if (self->session) {
     hk_session_editor_boundary(self->session);
   }
-  if (g_hk_engine) {
-    hk_engine_flush(g_hk_engine);
+  if (g_hk_engine && g_atomic_int_compare_and_exchange(&g_async_flush_running, 0, 1)) {
+    GThread* th = g_thread_new("hkrime-flush", async_engine_flush_thread, g_hk_engine);
+    if (th) {
+      g_thread_unref(th);
+    } else {
+      g_atomic_int_set(&g_async_flush_running, 0);
+    }
   }
   self->last_focus_id[0] = '\0';
   return G_SOURCE_REMOVE;
