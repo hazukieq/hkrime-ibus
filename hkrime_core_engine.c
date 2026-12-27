@@ -717,10 +717,26 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     page_badge = g_strdup_printf("\xE2\x80\xB9 %u/%u \xE2\x80\xBA", page_no, page_count);
   }
 
-  // Build preedit string
+  // Clamp cursor_in_page before building candidate-aware preedit
+  guint avail = (snap->num_candidates > self->page_offset)
+      ? (snap->num_candidates - self->page_offset)
+      : 0;
+  guint shown = avail < page_size ? avail : page_size;
+  if (shown > 0 && self->cursor_in_page >= shown) self->cursor_in_page = 0;
+
+  // Build preedit string dynamically for the currently highlighted candidate
+  // so browsing competing-syllable single chars (e.g. `shen a` vs `she na`) immediately
+  // reflects which syllable span the highlighted candidate covers.
+  const gboolean preview_mode =
+      (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW);
   const char* preedit_str = snap->preedit ? snap->preedit : "";
-  if (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW &&
-      snap->num_candidates > 0 && snap->candidates[0].display_text) {
+  if (shown > 0 && self->session) {
+    const uint32_t active_idx = self->page_offset + self->cursor_in_page;
+    const char* cand_pre = hk_session_candidate_preedit(self->session, active_idx, preview_mode);
+    if (cand_pre && *cand_pre) {
+      preedit_str = cand_pre;
+    }
+  } else if (preview_mode && snap->num_candidates > 0 && snap->candidates[0].display_text) {
     preedit_str = snap->candidates[0].display_text;
   }
 
@@ -812,12 +828,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
   ibus_lookup_table_set_page_size(self->table, page_size);
   ibus_lookup_table_set_orientation(self->table, g_ibus_hkrime_settings.lookup_table_orientation);
 
-  guint avail = (snap->num_candidates > self->page_offset)
-      ? (snap->num_candidates - self->page_offset)
-      : 0;
-  guint shown = avail < page_size ? avail : page_size;
   if (shown > 0) {
-    if (self->cursor_in_page >= shown) self->cursor_in_page = 0;
     const gboolean is_horiz =
         (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_VERTICAL);
     const gint cmt_mode = g_ibus_hkrime_settings.comment_mode;
