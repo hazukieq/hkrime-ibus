@@ -288,7 +288,7 @@ def test_ui_end_to_end(root: Path, temp: str) -> None:
     schema = source.lookup(setup.EXT_SCHEMA_ID, False)
     settings = Gio.Settings.new_full(schema, None, None)
 
-    app = setup.RimeSetupApp()
+    app = setup.HkrimeSetupApp()
     app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
     app.register(None)
 
@@ -504,7 +504,7 @@ def test_ui_end_to_end(root: Path, temp: str) -> None:
         win.destroy()
 
         # Re-open window to ensure [sync] & feature switches survive restart (regression test)
-        win2 = setup.RimePreferencesWindow(app)
+        win2 = setup.HkrimePreferencesWindow(app)
         assert win2._sync_dir_row.get_subtitle() == str(sync_dir)
         assert find_action_row(win2._general_page, "快捷菜单").get_activatable_widget().get_active() is False
         assert find_action_row(win2._general_page, "中英混输").get_activatable_widget().get_active() is False

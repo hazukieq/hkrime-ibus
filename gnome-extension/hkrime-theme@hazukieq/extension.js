@@ -720,18 +720,18 @@ export default class HkrimeThemeExtension extends Extension {
                 return;
 
             const sources = ism.inputSources || {};
-            let rimeIndex = null;
+            let hkrimeIndex = null;
             for (const i in sources) {
                 const src = sources[i];
                 if (src && src.type === 'ibus' && src.id === 'hkrime') {
-                    rimeIndex = i;
+                    hkrimeIndex = i;
                     break;
                 }
             }
-            if (rimeIndex === null)
+            if (hkrimeIndex === null)
                 return;
 
-            const menuItem = kb._menuItems?.[rimeIndex];
+            const menuItem = kb._menuItems?.[hkrimeIndex];
             if (menuItem) {
                 if (menuItem.label) {
                     const txt = menuItem.label.get_text();
@@ -769,9 +769,9 @@ export default class HkrimeThemeExtension extends Extension {
             }
 
             const cur = ism.currentSource;
-            const isRimeActive = cur && String(cur.index) === String(rimeIndex);
-            const indicatorLabel = kb._indicatorLabels?.[rimeIndex];
-            if (isRimeActive && indicatorLabel && kb._container) {
+            const isHkrimeActive = cur && String(cur.index) === String(hkrimeIndex);
+            const indicatorLabel = kb._indicatorLabels?.[hkrimeIndex];
+            if (isHkrimeActive && indicatorLabel && kb._container) {
                 this._brandedLabel = indicatorLabel;
                 this._trackBrandDestroy(indicatorLabel, () => {
                     if (this._brandedLabel === indicatorLabel)

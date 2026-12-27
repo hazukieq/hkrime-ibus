@@ -1003,7 +1003,7 @@ PREFERENCES_CSS = b"""
 """
 
 
-class RimePreferencesWindow(Adw.ApplicationWindow):
+class HkrimePreferencesWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app)
         self.set_title("hkrime 输入法首选项")
@@ -1296,8 +1296,8 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
                 self._progress_bar.set_fraction(max(0.0, min(1.0, fraction)))
 
     def _refresh_onboarding_status(self) -> None:
-        rime_dir = user_config_dir()
-        installed = [resource_ready(find_schema_path(rime_dir / "schemas", name))
+        hkrime_dir = user_config_dir()
+        installed = [resource_ready(find_schema_path(hkrime_dir / "schemas", name))
                      for name in ("hakka", "rime_ice")]
         self._schemas_ready = all(installed)
         source = "本地安装包" if find_builtin_schema_bundle() else "从 GitHub 下载"
@@ -1314,7 +1314,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         ready = 0
         for spec in PUBLIC_MODELS:
             row, button = self._model_widgets[spec["filename"]]
-            target = rime_dir / "models" / spec["filename"]
+            target = hkrime_dir / "models" / spec["filename"]
             if resource_ready(target):
                 ready += 1
                 row.set_subtitle(f"已安装 · {target.stat().st_size / (1024 * 1024):.1f} MB")
@@ -1394,8 +1394,8 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
     def _on_download_all_models(self, _btn: Gtk.Button) -> None:
         if self._busy:
             return
-        rime_dir = user_config_dir()
-        missing = [m for m in PUBLIC_MODELS if not resource_ready(rime_dir / "models" / m["filename"])]
+        hkrime_dir = user_config_dir()
+        missing = [m for m in PUBLIC_MODELS if not resource_ready(hkrime_dir / "models" / m["filename"])]
         self._download_models(missing if missing else list(PUBLIC_MODELS))
 
     def _download_models(self, specs: list[dict]) -> None:
@@ -2268,11 +2268,11 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self.add_toast(Adw.Toast.new("已复制资源标识"))
 
     def _refresh_general_info(self) -> None:
-        rime_dir = user_config_dir()
-        self._schemas = [schema_info(path) for path in discover_schema_paths(rime_dir / "schemas")]
+        hkrime_dir = user_config_dir()
+        self._schemas = [schema_info(path) for path in discover_schema_paths(hkrime_dir / "schemas")]
         self._populate_schemas()
         schemas = [item[:3] for item in self._schemas]
-        models = [model_info(path) for path in sorted((rime_dir / "models").glob("*"))
+        models = [model_info(path) for path in sorted((hkrime_dir / "models").glob("*"))
                   if not path.name.endswith(".part") and resource_ready(path)]
         for (button, count), title, entries in zip(
                 self._counts, ("已安装的输入方案", "已安装的模型"), (schemas, models)):
@@ -2419,9 +2419,9 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
         self._set_dirty(True)
 
     def _on_open_dir(self, _btn: Gtk.Button) -> None:
-        rime_dir = user_config_dir()
-        rime_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(["xdg-open", str(rime_dir)])
+        hkrime_dir = user_config_dir()
+        hkrime_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(hkrime_dir)])
 
     def _on_apply(self, _btn: Gtk.Button) -> None:
         self._apply_now()
@@ -2455,7 +2455,7 @@ class RimePreferencesWindow(Adw.ApplicationWindow):
             self.add_toast(Adw.Toast.new(f"保存失败：{exc}"))
 
 
-class RimeSetupApp(Adw.Application):
+class HkrimeSetupApp(Adw.Application):
     def __init__(self) -> None:
         super().__init__(
             application_id="im.hkrime.Setup",
@@ -2473,12 +2473,12 @@ class RimeSetupApp(Adw.Application):
         Gtk.Window.set_default_icon_name("hkrime")
         win = self.get_active_window()
         if win is None:
-            win = RimePreferencesWindow(self)
+            win = HkrimePreferencesWindow(self)
         win.present()
 
 
 def main() -> int:
-    app = RimeSetupApp()
+    app = HkrimeSetupApp()
     return app.run(sys.argv)
 
 
