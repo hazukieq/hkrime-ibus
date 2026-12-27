@@ -240,6 +240,8 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   const bool kaomoji = GetBool(inp, "kaomoji").value_or(true);
   const bool custom_phrase = GetBool(inp, "custom_phrase").value_or(true);
   const bool english_mix = GetBool(inp, "english_mix").value_or(true);
+  const bool auto_space = GetBool(per_schema, "auto_space")
+      .value_or(GetBool(inp, "auto_space").value_or(true));
   const std::string tone_mode = GetString(per_schema, "tone_display_mode")
       .value_or(GetString(inp, "tone_display_mode").value_or(""));
   const std::string tone_trig = GetString(per_schema, "tone_trigger")
@@ -249,7 +251,8 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   const uint32_t mask = HK_FLAG_GRAMMAR | HK_FLAG_NEURAL_LM | HK_FLAG_NEURAL_MANDARIN |
                         HK_FLAG_NEURAL_LEARNING | HK_FLAG_PERSONAL_CORPUS |
                         HK_FLAG_TRADITIONAL | HK_FLAG_EMOJI | HK_FLAG_KAOMOJI |
-                        HK_FLAG_CUSTOM_PHRASE | HK_FLAG_ENGLISH_MIX | HK_FLAG_SHOW_TONE;
+                        HK_FLAG_CUSTOM_PHRASE | HK_FLAG_ENGLISH_MIX | HK_FLAG_SHOW_TONE |
+                        HK_FLAG_AUTO_SPACE;
   uint32_t flags = 0;
   if (traditional) flags |= HK_FLAG_TRADITIONAL;
   if (emoji) flags |= HK_FLAG_EMOJI;
@@ -257,6 +260,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   if (custom_phrase) flags |= HK_FLAG_CUSTOM_PHRASE;
   if (english_mix) flags |= HK_FLAG_ENGLISH_MIX;
   if (show_tone) flags |= HK_FLAG_SHOW_TONE;
+  if (auto_space) flags |= HK_FLAG_AUTO_SPACE;
   if (sentence) {
     if (grammar) flags |= HK_FLAG_GRAMMAR;
     if (neural_lm) {
@@ -281,10 +285,17 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
       if (!fuzzy.empty()) fuzzy.push_back(';');
       fuzzy.append(r);
     };
-    if (GetBool(inp, "fuzzy_mn").value_or(false)) add_rule("@m=n");
-    if (GetBool(inp, "fuzzy_pt").value_or(false)) add_rule("@p=t");
-    if (GetBool(inp, "fuzzy_nng").value_or(false)) add_rule("@n=ng");
-    if (GetBool(inp, "typo_corrections").value_or(false)) {
+    if (GetBool(per_schema, "fuzzy_mn").value_or(GetBool(inp, "fuzzy_mn").value_or(false))) {
+      add_rule("@m=n");
+    }
+    if (GetBool(per_schema, "fuzzy_pt").value_or(GetBool(inp, "fuzzy_pt").value_or(false))) {
+      add_rule("@p=t");
+    }
+    if (GetBool(per_schema, "fuzzy_nng").value_or(GetBool(inp, "fuzzy_nng").value_or(false))) {
+      add_rule("@n=ng");
+    }
+    if (GetBool(per_schema, "typo_corrections")
+            .value_or(GetBool(inp, "typo_corrections").value_or(false))) {
       add_rule("@gn>ng");
       add_rule("@na>an");
       add_rule("@ma>am");

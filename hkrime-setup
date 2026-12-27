@@ -1995,6 +1995,21 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
             limit.connect("notify::selected", lambda row, _:
                           self._set_table_option(key, "max_code_length", lengths[row.get_selected()]))
             group.add(limit)
+            table_sec = doc.get("table") if isinstance(doc.get("table"), dict) else {}
+            schema_sec = doc.get("schema") if isinstance(doc.get("schema"), dict) else {}
+            if table_sec.get("auto_space") or schema_sec.get("script") == "latin":
+                prefix = f"schemas/overrides/{key}/"
+                legacy_as = read_bool(self._patch, "input/auto_space", True)
+                as_row = Adw.SwitchRow(
+                    title="英文自动空格",
+                    subtitle="选词后智能补空格，遇标点自动取消",
+                    active=read_bool(self._patch, prefix + "auto_space", legacy_as),
+                )
+                as_row.connect(
+                    "notify::active",
+                    lambda sw, _, p=prefix: self._set_key(p + "auto_space", sw.get_active()),
+                )
+                group.add(as_row)
         elif kind in ("音码", "双拼") and not unsupported:
             group = Adw.PreferencesGroup(title="整句预测")
             page.add(group)
@@ -2031,6 +2046,25 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                     lambda value, p=prefix: self._set_key(p + "tone_trigger", value),
                 ))
                 tone_grp.add(trig_row)
+            fuzzy_grp = Adw.PreferencesGroup(title="模糊音与纠错")
+            page.add(fuzzy_grp)
+            for fname, ftitle, fhint in (
+                ("fuzzy_mn", "-m / -n 韵尾模糊", "合口鼻音韵尾与舌尖鼻音韵尾互通"),
+                ("fuzzy_pt", "-p / -t 入声韵尾模糊", "双唇入声韵尾与舌尖入声韵尾互通"),
+                ("fuzzy_nng", "-n / -ng 前后鼻音模糊", "前后鼻音韵尾互通"),
+                ("typo_corrections", "常见按键纠错", "自动纠正 gn→ng、na→an、ma→am、ni→in、mi→im、ht→th"),
+            ):
+                legacy_f = read_bool(self._patch, f"input/{fname}", False)
+                frow = Adw.SwitchRow(
+                    title=ftitle,
+                    subtitle=fhint,
+                    active=read_bool(self._patch, prefix + fname, legacy_f),
+                )
+                frow.connect(
+                    "notify::active",
+                    lambda sw, _, k=prefix + fname: self._set_key(k, sw.get_active()),
+                )
+                fuzzy_grp.add(frow)
         schema = doc["schema"]
         lexicon = doc.get("lexicon") or {}
         info = Adw.PreferencesGroup(title="方案信息")
