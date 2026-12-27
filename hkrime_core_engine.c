@@ -167,28 +167,36 @@ static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self);
 static void request_redeploy(void);
 static void refresh_idle_trim_schedule(gboolean trim_excess_now);
 
-static gboolean flush_pending_hw_commit_cb(gpointer user_data) {
-  g_pending_hw_timer = 0;
-  IBusHkrimeEngine* self = current_engine;
-  (void)user_data;
-  if (!self || !self->focused || self->disabled) return G_SOURCE_REMOVE;
-  if (g_pending_hw_commit && *g_pending_hw_commit) {
-    gint64 age = g_get_monotonic_time() - g_pending_hw_commit_time_us;
-    if (!self->auto_private && age >= 0 && age <= HKRIME_PENDING_COMMIT_TTL_US) {
-      if (self->session) {
-        if (self->is_composing) {
-          hk_session_reset(self->session);
-          self->is_composing = FALSE;
-          ibus_hkrime_hide_ui(self);
-        }
-        hk_session_editor_boundary(self->session);
-      }
-      IBusText* text = ibus_text_new_from_string(g_pending_hw_commit);
-      ibus_engine_commit_text((IBusEngine*)self, text);
-    }
-    g_clear_pointer(&g_pending_hw_commit, g_free);
-    g_pending_hw_commit_time_us = 0;
+// The tool window may have focus when queuing. Once the next editor receives
+// focus, the payload belongs only to that focus interval, never its successor.
+static void clear_pending_commit(void) {
+  if (g_pending_hw_timer) {
+    g_source_remove(g_pending_hw_timer);
+    g_pending_hw_timer = 0;
   }
+  g_clear_pointer(&g_pending_hw_commit, g_free);
+  g_pending_hw_commit_time_us = 0;
+}
+
+static gboolean flush_pending_hw_commit_cb(gpointer user_data) {
+  IBusHkrimeEngine* self = user_data;
+  g_pending_hw_timer = 0;
+  gint64 age = g_get_monotonic_time() - g_pending_hw_commit_time_us;
+  gchar* pending = g_steal_pointer(&g_pending_hw_commit);
+  g_pending_hw_commit_time_us = 0;
+  if (pending && self == current_engine && self->focused && !self->disabled &&
+      !self->auto_private && age >= 0 && age <= HKRIME_PENDING_COMMIT_TTL_US) {
+    if (self->session) {
+      if (self->is_composing) {
+        hk_session_reset(self->session);
+        self->is_composing = FALSE;
+        ibus_hkrime_hide_ui(self);
+      }
+      hk_session_editor_boundary(self->session);
+    }
+    ibus_engine_commit_text((IBusEngine*)self, ibus_text_new_from_string(pending));
+  }
+  g_free(pending);
   return G_SOURCE_REMOVE;
 }
 
@@ -1244,8 +1252,8 @@ static gboolean focus_out_boundary_cb(gpointer user_data) {
     hk_session_editor_boundary(self->session);
   }
   if (g_hk_engine && g_atomic_int_compare_and_exchange(&g_async_flush_running, 0, 1)) {
-    ibus_hkrime_cancel_idle_trim();
-  ibus_hkrime_finish_flush();
+    // Keep the eviction deadline. idle_trim_cb already retries during flush.
+    ibus_hkrime_finish_flush();
     flush_thread = g_thread_new("hkrime-flush", async_engine_flush_thread, g_hk_engine);
   }
   self->last_focus_id[0] = '\0';
@@ -1259,8 +1267,12 @@ static void cancel_focus_out_boundary(IBusHkrimeEngine* self) {
   }
 }
 
+static void ibus_hkrime_engine_focus_out(IBusEngine* engine);
+
 static void ibus_hkrime_engine_focus_in(IBusEngine* engine) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (current_engine && current_engine != self && current_engine->focused)
+    ibus_hkrime_engine_focus_out((IBusEngine*)current_engine);
   current_engine = self;
   self->focused = TRUE;
   const gboolean had_pending_out = (self->focus_out_boundary_timer != 0);
@@ -1299,13 +1311,11 @@ static void ibus_hkrime_engine_focus_in(IBusEngine* engine) {
     hkrime_apply_preferences(self->session, self->current_schema);
   }
   ibus_engine_register_properties(engine, self->props);
-  if (g_pending_hw_commit && *g_pending_hw_commit) {
-    if (g_pending_hw_timer) {
-      g_source_remove(g_pending_hw_timer);
-      g_pending_hw_timer = 0;
-    }
-    // Delay slightly after focus_in so Wayland text-input-v3 finishes activating on target app.
-    g_pending_hw_timer = g_timeout_add(120, flush_pending_hw_commit_cb, NULL);
+  if (self->auto_private) {
+    clear_pending_commit();
+  } else if (g_pending_hw_commit && !g_pending_hw_timer) {
+    // Wait for the target's Wayland content type. Focus loss cancels delivery.
+    g_pending_hw_timer = g_timeout_add(120, flush_pending_hw_commit_cb, self);
   }
   ibus_hkrime_engine_update(self);
 }
@@ -1317,6 +1327,7 @@ static void ibus_hkrime_engine_focus_out(IBusEngine* engine) {
   if (self->has_focus_id) {
     g_strlcpy(self->last_focus_id, self->active_focus_id, sizeof(self->last_focus_id));
   }
+  if (current_engine == self && g_pending_hw_timer) clear_pending_commit();
   self->focused = FALSE;
   self->has_focus_id = FALSE;
   self->active_focus_id[0] = '\0';
@@ -1347,6 +1358,9 @@ static void ibus_hkrime_engine_focus_in_id(IBusEngine* engine,
                                            const gchar* object_path,
                                            const gchar* client) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  // FocusInId(new) may arrive before FocusOutId(old).
+  if (self->focused && self->has_focus_id && g_strcmp0(self->active_focus_id, object_path))
+    ibus_hkrime_engine_focus_out(engine);
   self->has_focus_id = (object_path && *object_path);
   if (self->has_focus_id) {
     g_strlcpy(self->active_focus_id, object_path, sizeof(self->active_focus_id));
@@ -1403,6 +1417,7 @@ static void ibus_hkrime_engine_set_content_type(IBusEngine* engine,
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
   self->auto_private = (purpose == IBUS_INPUT_PURPOSE_PASSWORD ||
                         purpose == IBUS_INPUT_PURPOSE_PIN);
+  if (self == current_engine && self->auto_private) clear_pending_commit();
   if (self->session) {
     gboolean priv = self->auto_private || self->manual_private;
     hk_session_set_flags(self->session, HK_FLAG_PRIVATE_MODE,
@@ -1419,6 +1434,7 @@ static void ibus_hkrime_engine_enable(IBusEngine* engine) {
 
 static void ibus_hkrime_engine_disable(IBusEngine* engine) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)engine;
+  if (self == current_engine) clear_pending_commit();
   self->disabled = TRUE;
   self->is_composing = FALSE;
   self->last_commit_time_us = 0;
@@ -1518,6 +1534,9 @@ static gboolean idle_trim_cb(gpointer user_data) {
                     tr.released_cache_refs, tr.unmapped_dicts, tr.unloaded_models,
                     tr.still_referenced, tr.remaining_idle,
                     (unsigned long long)tr.next_trim_delay_ms);
+    if (tr.released_cache_refs > 0) {
+      malloc_trim(0);
+    }
   }
   if (tr.next_trim_delay_ms > 0) {
     schedule_idle_trim_delay(tr.next_trim_delay_ms);
@@ -1849,7 +1868,10 @@ static void ibus_hkrime_engine_init(IBusHkrimeEngine* self) {
 
 static void ibus_hkrime_engine_destroy(IBusHkrimeEngine* self) {
   if (g_active_engines) g_ptr_array_remove_fast(g_active_engines, self);
-  if (current_engine == self) current_engine = NULL;
+  if (current_engine == self) {
+    clear_pending_commit();
+    current_engine = NULL;
+  }
   cancel_focus_out_boundary(self);
   clear_limit_notice(self);
   if (self->session) {
@@ -1970,7 +1992,10 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
     // QueueCommit is called by standalone GTK4 tool windows (e.g. hkrime-symbols)
     // which hold Wayland focus while clicked; always queue for flush on target focus_in
     // so we never accidentally commit back into the tool's own search entry.
-    if (text && *text) {
+    if (text && *text && !self->auto_private) {
+      if (g_pending_hw_commit &&
+          g_get_monotonic_time() - g_pending_hw_commit_time_us > HKRIME_PENDING_COMMIT_TTL_US)
+        clear_pending_commit();
       gsize add_len = strlen(text);
       gsize cur_len = g_pending_hw_commit ? strlen(g_pending_hw_commit) : 0;
       if (cur_len + add_len <= HKRIME_MAX_PENDING_COMMIT_BYTES) {
@@ -2009,8 +2034,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
   }
 
   if (!strcmp(method, "ClearPendingCommit")) {
-    g_clear_pointer(&g_pending_hw_commit, g_free);
-    g_pending_hw_commit_time_us = 0;
+    clear_pending_commit();
     g_dbus_method_invocation_return_value(call, NULL);
     return;
   }
@@ -2019,7 +2043,7 @@ static void schema_method(GDBusConnection* connection, const gchar* sender,
     const char* text = NULL;
     g_variant_get(params, "(&s)", &text);
     gboolean immediate = FALSE;
-    if (text && *text) {
+    if (text && *text && !self->auto_private) {
       if (self->focused && !self->disabled) {
         if (self->session) {
           if (self->is_composing) {
