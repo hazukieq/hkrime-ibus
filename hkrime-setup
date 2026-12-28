@@ -2010,6 +2010,20 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                     lambda sw, _, p=prefix: self._set_key(p + "auto_space", sw.get_active()),
                 )
                 group.add(as_row)
+            lex_sec = doc.get("lexicon") if isinstance(doc.get("lexicon"), dict) else {}
+            if lex_sec.get("gloss_file"):
+                prefix = f"schemas/overrides/{key}/"
+                cur_gloss = read_str(self._patch, prefix + "gloss_mode", "both")
+                gloss_row = Adw.ActionRow(
+                    title="音标与词性释义",
+                    subtitle="候选栏显示美式 IPA，底栏动态展示高亮词的词性与释义",
+                )
+                gloss_row.add_suffix(segmented(
+                    [("both", "音标+释义"), ("ipa", "仅音标"), ("off", "关闭")],
+                    cur_gloss,
+                    lambda value, p=prefix: self._set_key(p + "gloss_mode", value),
+                ))
+                group.add(gloss_row)
         elif kind in ("音码", "双拼") and not unsupported:
             group = Adw.PreferencesGroup(title="整句预测")
             page.add(group)

@@ -730,12 +730,15 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
   const gboolean preview_mode =
       (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW);
   const char* preedit_str = snap->preedit ? snap->preedit : "";
+  const char* active_gloss = NULL;
   if (shown > 0 && self->session) {
     const uint32_t active_idx = self->page_offset + self->cursor_in_page;
     const char* cand_pre = hk_session_candidate_preedit(self->session, active_idx, preview_mode);
     if (cand_pre && *cand_pre) {
       preedit_str = cand_pre;
     }
+    const char* g = hk_session_candidate_gloss(self->session, active_idx);
+    if (g && *g) active_gloss = g;
   } else if (preview_mode && snap->num_candidates > 0 && snap->candidates[0].display_text) {
     preedit_str = snap->candidates[0].display_text;
   }
@@ -754,26 +757,34 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     ibus_engine_update_preedit_text_with_mode((IBusEngine*)self, preedit_text,
                                               char_len, TRUE, IBUS_ENGINE_PREEDIT_CLEAR);
     self->preedit_visible = TRUE;
-    if (self->limit_notice_active || page_badge) {
-      gchar* combined = NULL;
+    if (self->limit_notice_active || page_badge || active_gloss) {
+      gchar* header = NULL;
       if (self->limit_notice_active && page_badge) {
-        combined = g_strdup_printf("已达 %d 键上限\t%s", HKRIME_MAX_CODE_LENGTH, page_badge);
+        header = g_strdup_printf("已达 %d 键上限\t%s", HKRIME_MAX_CODE_LENGTH, page_badge);
       } else if (self->limit_notice_active) {
-        combined = g_strdup_printf("已达 %d 键上限", HKRIME_MAX_CODE_LENGTH);
+        header = g_strdup_printf("已达 %d 键上限", HKRIME_MAX_CODE_LENGTH);
+      } else if (page_badge) {
+        header = g_strdup_printf("\t%s", page_badge);
       } else {
-        combined = g_strdup_printf("\t%s", page_badge);
+        header = g_strdup("");
       }
+      gchar* combined = active_gloss ? g_strdup_printf("%s\n%s", header, active_gloss) : g_strdup(header);
+      guint header_len = (guint)g_utf8_strlen(header, -1);
+      g_free(header);
       IBusText* aux = ibus_text_new_from_string(combined);
       guint total = (guint)g_utf8_strlen(combined, -1);
       if (self->limit_notice_active) {
         guint badge_len = page_badge ? (guint)g_utf8_strlen(page_badge, -1) : 0;
-        guint notice_end = (badge_len > 0 && total > badge_len + 1) ? (total - badge_len - 1) : total;
+        guint notice_end = (badge_len > 0 && header_len > badge_len + 1) ? (header_len - badge_len - 1) : header_len;
         ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0xd93025, 0, notice_end);
-        if (badge_len > 0 && total > badge_len) {
-          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, total - badge_len, total);
+        if (badge_len > 0 && header_len > badge_len) {
+          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, header_len - badge_len, header_len);
         }
-      } else {
-        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, 0, total);
+      } else if (header_len > 0) {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, 0, header_len);
+      }
+      if (active_gloss && total > header_len) {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x777777, header_len, total);
       }
       g_free(combined);
       ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
@@ -783,32 +794,40 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
       self->aux_visible = FALSE;
     }
   } else {
-    if (self->limit_notice_active || page_badge) {
+    if (self->limit_notice_active || page_badge || active_gloss) {
       g_object_ref_sink(preedit_text);
       g_object_unref(preedit_text);
-      gchar* combined = NULL;
+      gchar* header = NULL;
       if (self->limit_notice_active && page_badge) {
-        combined = g_strdup_printf("%s  · 已达 %d 键上限\t%s",
-                                   preedit_str, HKRIME_MAX_CODE_LENGTH, page_badge);
+        header = g_strdup_printf("%s  · 已达 %d 键上限\t%s",
+                                 preedit_str, HKRIME_MAX_CODE_LENGTH, page_badge);
       } else if (self->limit_notice_active) {
-        combined = g_strdup_printf("%s  · 已达 %d 键上限",
-                                   preedit_str, HKRIME_MAX_CODE_LENGTH);
+        header = g_strdup_printf("%s  · 已达 %d 键上限",
+                                 preedit_str, HKRIME_MAX_CODE_LENGTH);
+      } else if (page_badge) {
+        header = g_strdup_printf("%s\t%s", preedit_str, page_badge);
       } else {
-        combined = g_strdup_printf("%s\t%s", preedit_str, page_badge);
+        header = g_strdup(preedit_str);
       }
+      gchar* combined = active_gloss ? g_strdup_printf("%s\n%s", header, active_gloss) : g_strdup(header);
+      guint header_len = (guint)g_utf8_strlen(header, -1);
+      g_free(header);
       IBusText* aux = ibus_text_new_from_string(combined);
       guint total = (guint)g_utf8_strlen(combined, -1);
       if (self->limit_notice_active) {
         guint badge_len = page_badge ? (guint)g_utf8_strlen(page_badge, -1) : 0;
-        guint notice_end = (badge_len > 0 && total > badge_len + 1) ? (total - badge_len - 1) : total;
+        guint notice_end = (badge_len > 0 && header_len > badge_len + 1) ? (header_len - badge_len - 1) : header_len;
         if (notice_end > char_len) {
           ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0xd93025, char_len, notice_end);
         }
-        if (badge_len > 0 && total > badge_len) {
-          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, total - badge_len, total);
+        if (badge_len > 0 && header_len > badge_len) {
+          ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, header_len - badge_len, header_len);
         }
-      } else if (total > char_len) {
-        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, char_len, total);
+      } else if (header_len > char_len) {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, char_len, header_len);
+      }
+      if (active_gloss && total > header_len) {
+        ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x777777, header_len, total);
       }
       g_free(combined);
       ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
@@ -832,8 +851,8 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     const gboolean is_horiz =
         (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_VERTICAL);
     const gint cmt_mode = g_ibus_hkrime_settings.comment_mode;
-    const float max_inner_w = is_horiz ? 540.0f : 260.0f;
-    const float max_item_budget = is_horiz ? 156.0f : 238.0f;
+    const float max_inner_w = is_horiz ? 540.0f : 380.0f;
+    const float max_item_budget = is_horiz ? 156.0f : 340.0f;
     gboolean show_cmt[9] = {0};
     float total_horiz_w = 12.0f;
 

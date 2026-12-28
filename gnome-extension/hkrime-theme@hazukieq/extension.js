@@ -242,6 +242,16 @@ export default class HkrimeThemeExtension extends Extension {
         row.add_child(badge);
         content.insert_child_at_index(row, auxIdx);
 
+        const footer = new St.Label({
+            style_class: 'hkrime-gloss-footer',
+            visible: false,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.FILL,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        footer.clutter_text.ellipsize = Pango.EllipsizeMode.END;
+        content.add_child(footer);
+
         this._origAuxStyle = aux.get_style();
         this._origAuxOpacity = aux.opacity;
         aux.set_style('width: 0px; height: 0px; max-width: 0px; max-height: 0px; padding: 0; margin: 0; border-width: 0;');
@@ -250,16 +260,26 @@ export default class HkrimeThemeExtension extends Extension {
         this._headerRow = row;
         this._auxDisplay = display;
         this._pageBadge = badge;
+        this._glossFooter = footer;
 
         const syncAux = () => {
-            const raw = aux.text || '';
+            const rawAll = aux.text || '';
+            const active = this._isHkrimeActive();
+            const nl = active ? rawAll.indexOf('\n') : -1;
+            const raw = nl >= 0 ? rawAll.slice(0, nl) : rawAll;
+            const gloss = nl >= 0 ? rawAll.slice(nl + 1).trim() : '';
+
+            footer.text = gloss;
+            footer.visible = active && aux.visible && gloss.length > 0;
+
             const tab = raw.indexOf('\t');
-            if (!this._isHkrimeActive() || tab < 0) {
+            if (!active || tab < 0) {
                 display.text = raw;
                 display.visible = raw.length > 0;
                 badge.visible = false;
                 badge.text = '';
                 row.remove_style_class_name('hkrime-header-page-only');
+                row.visible = aux.visible && raw.length > 0;
                 return;
             }
             const left = raw.slice(0, tab);
@@ -271,6 +291,7 @@ export default class HkrimeThemeExtension extends Extension {
             display.visible = left.length > 0;
             badge.text = right;
             badge.visible = right.length > 0;
+            row.visible = aux.visible && (left.length > 0 || right.length > 0);
             if (left.length === 0 && right.length > 0)
                 row.add_style_class_name('hkrime-header-page-only');
             else
@@ -279,10 +300,12 @@ export default class HkrimeThemeExtension extends Extension {
 
         this._auxLabelNotifyId = aux.connect('notify::text', syncAux);
         this._auxVisibleId = aux.connect('notify::visible', () => {
-            row.visible = aux.visible;
             if (!aux.visible) {
+                row.visible = false;
                 badge.visible = false;
                 badge.text = '';
+                footer.visible = false;
+                footer.text = '';
             } else {
                 syncAux();
             }
@@ -305,6 +328,13 @@ export default class HkrimeThemeExtension extends Extension {
             aux.set_style(this._origAuxStyle ?? null);
             if (this._origAuxOpacity !== undefined)
                 aux.opacity = this._origAuxOpacity;
+        }
+        if (this._glossFooter) {
+            const content = this._glossFooter.get_parent();
+            if (content)
+                content.remove_child(this._glossFooter);
+            this._glossFooter.destroy();
+            this._glossFooter = null;
         }
         if (this._headerRow) {
             const content = this._headerRow.get_parent();
@@ -396,8 +426,21 @@ export default class HkrimeThemeExtension extends Extension {
                 }
                 return;
             }
+            // Apply crisp IPA font ('Noto Sans') + subtle 0.88x scale exclusively to /IPA/ spans
+            // so IPA Extensions (ɪ ʊ ə ʒ ˈ ˌ) never fall back to oversized CJK glyphs.
+            this._applyIpaFontAttrs();
             this._scheduleCandidateMarquee(area);
         };
+        this._signals.push([popup, popup.connect('notify::visible', () => {
+            if (popup.visible && this._isHkrimeActive()) {
+                this._applyIpaFontAttrs();
+                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                    if (popup.visible && this._isHkrimeActive())
+                        this._applyIpaFontAttrs();
+                    return GLib.SOURCE_REMOVE;
+                });
+            }
+        })]);
 
         this._marqueeVisId = popup.connect('notify::visible', () => {
             if (!popup.visible)
@@ -430,6 +473,30 @@ export default class HkrimeThemeExtension extends Extension {
         }
     }
 
+    _applyIpaFontAttrs() {
+        if (!this._marqueeWrapped) return;
+        const enc = new TextEncoder();
+        for (const box of this._marqueeWrapped) {
+            const ct = box._candidateLabel?.clutter_text;
+            const txt = box._candidateLabel?.text || '';
+            const slashStart = txt.indexOf(' /');
+            if (ct && slashStart >= 0 && txt.endsWith('/')) {
+                const byteStart = enc.encode(txt.slice(0, slashStart + 1)).length;
+                const byteEnd = enc.encode(txt).length;
+                const attrs = ct.get_attributes()?.copy() || new Pango.AttrList();
+                const fam = Pango.attr_family_new('Noto Sans');
+                fam.start_index = byteStart;
+                fam.end_index = byteEnd;
+                attrs.insert(fam);
+                const sc = Pango.attr_scale_new(0.88);
+                sc.start_index = byteStart;
+                sc.end_index = byteEnd;
+                attrs.insert(sc);
+                ct.set_attributes(attrs);
+            }
+        }
+    }
+
     _estimateCandidateWidth(text) {
         if (!text) return 0;
         let w = 0;
@@ -441,7 +508,7 @@ export default class HkrimeThemeExtension extends Extension {
 
     _scheduleCandidateMarquee(area) {
         const isHoriz = area._orientation === IBus.Orientation.HORIZONTAL;
-        const maxW = isHoriz ? 148 : 212;
+        const maxW = isHoriz ? 148 : 340;
         const maybeOverflowing = [];
 
         // Zero synchronous Pango get_preferred_width() on the typing hot path:

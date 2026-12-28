@@ -71,6 +71,16 @@
   background-color: rgba(128, 128, 128, 0.12);
 }
 
+.candidate-popup-boxpointer.hkrime-popup .hkrime-gloss-footer {
+  font-size: 0.84em;
+  font-weight: 400;
+  opacity: 0.82;
+  padding: 5px 8px 1px 8px;
+  margin-top: 4px;
+  border-top: 1px solid rgba(128, 128, 128, 0.16);
+  max-width: 34em;
+}
+
 .candidate-popup-boxpointer.hkrime-popup .candidate-box {
   padding: 4px 9px;
   margin: 1px 0;

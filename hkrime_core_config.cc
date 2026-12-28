@@ -246,6 +246,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
       .value_or(GetString(inp, "tone_display_mode").value_or(""));
   const std::string tone_trig = GetString(per_schema, "tone_trigger")
       .value_or(GetString(inp, "tone_trigger").value_or(""));
+  const std::string gloss_mode = GetString(per_schema, "gloss_mode").value_or("both");
   const bool show_tone = (tone_mode != "off") && GetBool(inp, "show_tone").value_or(true);
 
   const uint32_t mask = HK_FLAG_GRAMMAR | HK_FLAG_NEURAL_LM | HK_FLAG_NEURAL_MANDARIN |
@@ -270,6 +271,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   hk_session_set_flags(session, mask, flags);
 
   hk_session_set_tone_display_mode(session, tone_mode.c_str());
+  hk_session_set_gloss_mode(session, gloss_mode.c_str());
 
   char trig_ch = '\0';
   if (tone_trig == "tab" || tone_trig == "Tab") {
