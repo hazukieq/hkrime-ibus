@@ -484,7 +484,7 @@ export default class HkrimeThemeExtension extends Extension {
                 const byteStart = enc.encode(txt.slice(0, slashStart + 1)).length;
                 const byteEnd = enc.encode(txt).length;
                 const attrs = ct.get_attributes()?.copy() || new Pango.AttrList();
-                const fam = Pango.attr_family_new('Noto Sans');
+                const fam = Pango.attr_family_new('Doulos SIL, Cambria, DejaVu Sans, Noto Sans');
                 fam.start_index = byteStart;
                 fam.end_index = byteEnd;
                 attrs.insert(fam);
@@ -508,7 +508,7 @@ export default class HkrimeThemeExtension extends Extension {
 
     _scheduleCandidateMarquee(area) {
         const isHoriz = area._orientation === IBus.Orientation.HORIZONTAL;
-        const maxW = isHoriz ? 148 : 340;
+        const maxW = isHoriz ? 148 : 420;
         const maybeOverflowing = [];
 
         // Zero synchronous Pango get_preferred_width() on the typing hot path:
