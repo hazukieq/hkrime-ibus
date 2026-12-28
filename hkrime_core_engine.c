@@ -297,36 +297,43 @@ static void render_quick_menu(IBusHkrimeEngine* self) {
   ibus_lookup_table_set_orientation(self->table, IBUS_ORIENTATION_VERTICAL);
 
   guint item_idx = 0;
-  self->menu_schema_count = 0;
   self->menu_theme_count = 0;
 
   if (self->menu_tab == 0) {
-    // Tab 0: 方案 (all desktop-supported schemas, active first, then enabled, then disabled)
+    // Tab 0: 方案 — snapshot row order once on menu open (active -> enabled -> disabled),
+    // and keep it frozen across Space enable/disable toggles so rows never jump.
     if (g_hk_engine) {
-      uint32_t total = hk_engine_schema_count(g_hk_engine);
-      for (int pass = 0; pass < 3 && item_idx < 9; ++pass) {
-        for (uint32_t i = 0; i < total && item_idx < 9; ++i) {
-          const char* sid = hk_engine_schema_id(g_hk_engine, i);
-          if (!sid || !*sid) continue;
-          if (hk_engine_schema_desktop_support(g_hk_engine, i) == HK_DESKTOP_UNSUPPORTED) continue;
-          gboolean is_cur = !strcmp(self->current_schema, sid);
-          gboolean is_en = hkrime_schema_enabled(sid);
-          if (pass == 0 && !is_cur) continue;
-          if (pass == 1 && (is_cur || !is_en)) continue;
-          if (pass == 2 && (is_cur || is_en)) continue;
-          g_strlcpy(self->menu_schema_ids[self->menu_schema_count], sid,
-                    sizeof(self->menu_schema_ids[0]));
-          self->menu_schema_count++;
-          const char* sname = find_schema_display_name(sid);
-          const char* badge = is_cur ? "✓ 当前" : (is_en ? "已启用" : "未启用");
-          gchar* line = g_strdup_printf("%s  [%s]", sname, badge);
-          ibus_lookup_table_append_candidate(self->table, ibus_text_new_from_string(line));
-          g_free(line);
-          gchar lbl[4];
-          g_snprintf(lbl, sizeof(lbl), "%u", item_idx + 1);
-          ibus_lookup_table_set_label(self->table, item_idx, ibus_text_new_from_string(lbl));
-          item_idx++;
+      if (self->menu_schema_count == 0) {
+        uint32_t total = hk_engine_schema_count(g_hk_engine);
+        for (int pass = 0; pass < 3 && self->menu_schema_count < 9; ++pass) {
+          for (uint32_t i = 0; i < total && self->menu_schema_count < 9; ++i) {
+            const char* sid = hk_engine_schema_id(g_hk_engine, i);
+            if (!sid || !*sid) continue;
+            if (hk_engine_schema_desktop_support(g_hk_engine, i) == HK_DESKTOP_UNSUPPORTED) continue;
+            gboolean is_cur = !strcmp(self->current_schema, sid);
+            gboolean is_en = hkrime_schema_enabled(sid);
+            if (pass == 0 && !is_cur) continue;
+            if (pass == 1 && (is_cur || !is_en)) continue;
+            if (pass == 2 && (is_cur || is_en)) continue;
+            g_strlcpy(self->menu_schema_ids[self->menu_schema_count], sid,
+                      sizeof(self->menu_schema_ids[0]));
+            self->menu_schema_count++;
+          }
         }
+      }
+      for (uint32_t i = 0; i < self->menu_schema_count && item_idx < 9; ++i) {
+        const char* sid = self->menu_schema_ids[i];
+        gboolean is_cur = !strcmp(self->current_schema, sid);
+        gboolean is_en = hkrime_schema_enabled(sid);
+        const char* sname = find_schema_display_name(sid);
+        const char* badge = is_cur ? "✓ 当前" : (is_en ? "已启用" : "未启用");
+        gchar* line = g_strdup_printf("%s  [%s]", sname, badge);
+        ibus_lookup_table_append_candidate(self->table, ibus_text_new_from_string(line));
+        g_free(line);
+        gchar lbl[4];
+        g_snprintf(lbl, sizeof(lbl), "%u", item_idx + 1);
+        ibus_lookup_table_set_label(self->table, item_idx, ibus_text_new_from_string(lbl));
+        item_idx++;
       }
     }
   } else if (self->menu_tab == 1) {
@@ -1002,6 +1009,7 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     self->menu_open = TRUE;
     self->menu_tab = 0;
     self->menu_cursor = 0;
+    self->menu_schema_count = 0;
     render_quick_menu(self);
     return TRUE;
   }
