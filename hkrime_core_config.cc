@@ -285,7 +285,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   const bool kaomoji = GetBool(inp, "kaomoji").value_or(true);
   const bool custom_phrase = GetBool(inp, "custom_phrase").value_or(true);
   const bool english_mix = GetBool(inp, "english_mix").value_or(true);
-  const bool predict = GetBool(inp, "predict").value_or(true);
+  const bool predict = GetBool(inp, "predict").value_or(false);
   const bool auto_space = GetBool(per_schema, "auto_space")
       .value_or(GetBool(inp, "auto_space").value_or(true));
   const std::string tone_mode = GetString(per_schema, "tone_display_mode")

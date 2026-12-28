@@ -1356,7 +1356,7 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     const gboolean no_mods = !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER | HK_MOD_SHIFT));
     const gboolean is_vert =
         (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_HORIZONTAL);
-    if (keyval == IBUS_KEY_Escape) {
+    if (keyval == IBUS_KEY_Escape || keyval == IBUS_KEY_BackSpace) {
       clear_predict_state(self);
       ibus_hkrime_hide_ui(self);
       return TRUE;
