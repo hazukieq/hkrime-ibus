@@ -14,12 +14,16 @@ typedef struct HkrimeFooterPluginConfig {
   gboolean allow_commit;
 } HkrimeFooterPluginConfig;
 
+#define HKRIME_FOOTER_MAX_SUGGESTIONS 5
+
 typedef void (*HkrimeFooterPluginCallback)(gpointer user_data,
                                            uint64_t req_generation,
                                            gboolean ok,
                                            const char* text,
                                            const char* badge,
-                                           const char* commit_text);
+                                           const char* commit_text,
+                                           const char* const* suggestions,
+                                           guint num_suggestions);
 
 /* Launches a non-blocking Unix Domain Socket NDJSON-RPC 2.0 `footer.query` call.
    Caller owns a ref on `user_data` if it is a GObject and should pass `destroy_notify`

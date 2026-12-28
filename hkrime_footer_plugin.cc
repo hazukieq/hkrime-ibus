@@ -93,6 +93,27 @@ bool ExtractJsonString(const std::string& json, const char* key, std::string* ou
   return false;
 }
 
+// Extract up to max_items `"text"` strings inside `"suggestions": [ ... ]`.
+void ExtractSuggestions(const std::string& json, std::vector<std::string>* out, size_t max_items) {
+  out->clear();
+  size_t pos = json.find("\"suggestions\"");
+  if (pos == std::string::npos) return;
+  size_t lb = json.find('[', pos);
+  if (lb == std::string::npos) return;
+  size_t rb = json.find(']', lb + 1);
+  if (rb == std::string::npos) rb = json.size();
+  size_t cur = lb + 1;
+  while (cur < rb && out->size() < max_items) {
+    size_t tpos = json.find("\"text\"", cur);
+    if (tpos == std::string::npos || tpos >= rb) break;
+    std::string val;
+    if (ExtractJsonString(json.substr(tpos, rb - tpos), "text", &val) && !val.empty()) {
+      out->push_back(std::move(val));
+    }
+    cur = tpos + 6;
+  }
+}
+
 struct QueryJob {
   std::string socket_path;
   guint timeout_ms = 2500;
@@ -106,13 +127,21 @@ struct QueryJob {
   std::string text;
   std::string badge;
   std::string commit_text;
+  std::vector<std::string> suggestions;
 };
 
 gboolean DeliverOnMainLoop(gpointer data) {
   auto* job = static_cast<QueryJob*>(data);
   if (job->cb) {
+    const char* ptrs[HKRIME_FOOTER_MAX_SUGGESTIONS] = {nullptr};
+    guint n = 0;
+    for (const auto& s : job->suggestions) {
+      if (n >= HKRIME_FOOTER_MAX_SUGGESTIONS) break;
+      ptrs[n++] = s.c_str();
+    }
     job->cb(job->user_data, job->req_generation, job->ok,
-            job->text.c_str(), job->badge.c_str(), job->commit_text.c_str());
+            job->text.c_str(), job->badge.c_str(), job->commit_text.c_str(),
+            ptrs, n);
   }
   if (job->destroy_notify && job->user_data) {
     job->destroy_notify(job->user_data);
@@ -150,6 +179,7 @@ void RunQueryWorker(QueryJob* job) {
             ExtractJsonString(sub, "text", &job->text);
             ExtractJsonString(sub, "badge", &job->badge);
             ExtractJsonString(sub, "commit_text", &job->commit_text);
+            ExtractSuggestions(sub, &job->suggestions, HKRIME_FOOTER_MAX_SUGGESTIONS);
             job->ok = !job->text.empty();
           }
         }

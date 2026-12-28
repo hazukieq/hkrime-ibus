@@ -285,6 +285,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   const bool kaomoji = GetBool(inp, "kaomoji").value_or(true);
   const bool custom_phrase = GetBool(inp, "custom_phrase").value_or(true);
   const bool english_mix = GetBool(inp, "english_mix").value_or(true);
+  const bool predict = GetBool(inp, "predict").value_or(true);
   const bool auto_space = GetBool(per_schema, "auto_space")
       .value_or(GetBool(inp, "auto_space").value_or(true));
   const std::string tone_mode = GetString(per_schema, "tone_display_mode")
@@ -298,7 +299,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
                         HK_FLAG_NEURAL_LEARNING | HK_FLAG_PERSONAL_CORPUS |
                         HK_FLAG_TRADITIONAL | HK_FLAG_EMOJI | HK_FLAG_KAOMOJI |
                         HK_FLAG_CUSTOM_PHRASE | HK_FLAG_ENGLISH_MIX | HK_FLAG_SHOW_TONE |
-                        HK_FLAG_AUTO_SPACE;
+                        HK_FLAG_AUTO_SPACE | HK_FLAG_PREDICT;
   uint32_t flags = 0;
   if (traditional) flags |= HK_FLAG_TRADITIONAL;
   if (emoji) flags |= HK_FLAG_EMOJI;
@@ -307,6 +308,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   if (english_mix) flags |= HK_FLAG_ENGLISH_MIX;
   if (show_tone) flags |= HK_FLAG_SHOW_TONE;
   if (auto_space) flags |= HK_FLAG_AUTO_SPACE;
+  if (predict) flags |= HK_FLAG_PREDICT;
   if (sentence) {
     if (grammar) flags |= HK_FLAG_GRAMMAR;
     if (neural_lm) {

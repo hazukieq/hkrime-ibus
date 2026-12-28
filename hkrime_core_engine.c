@@ -152,12 +152,23 @@ struct _IBusHkrimeEngine {
   guint menu_theme_count;
   char current_schema[128];
 
-  /* RFC-0003 async footer plugin state (cleared on any key/cursor/reset) */
+  /* RFC-0003 async footer/extended plugin state (cleared on page turn/key/reset) */
   uint64_t plugin_req_gen;
   gboolean plugin_pending;
   char plugin_text[512];
   char plugin_badge[64];
   char plugin_commit_text[256];
+  char plugin_suggestions[HKRIME_FOOTER_MAX_SUGGESTIONS][256];
+  guint plugin_suggestion_count;
+  guint ext_normal_shown;
+  guint ext_shown;
+  guint plugin_notice_timer;
+
+  /* Post-commit next-word Predict state (normal lookup-table interaction) */
+  gboolean predict_active;
+  char predict_items[5][128];
+  guint predict_count;
+  guint predict_cursor;
 };
 
 #define HKRIME_MAX_CODE_LENGTH 48
@@ -244,11 +255,31 @@ static void show_limit_notice(IBusHkrimeEngine* self) {
 
 static void clear_footer_plugin_state(IBusHkrimeEngine* self) {
   if (!self) return;
+  if (self->plugin_notice_timer) {
+    g_source_remove(self->plugin_notice_timer);
+    self->plugin_notice_timer = 0;
+  }
   self->plugin_req_gen++;
   self->plugin_pending = FALSE;
   self->plugin_text[0] = '\0';
   self->plugin_badge[0] = '\0';
   self->plugin_commit_text[0] = '\0';
+  self->plugin_suggestion_count = 0;
+  self->ext_normal_shown = 0;
+  self->ext_shown = 0;
+}
+
+static gboolean hide_plugin_notice_cb(gpointer user_data) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)user_data;
+  self->plugin_notice_timer = 0;
+  if (!self->plugin_pending && self->plugin_suggestion_count == 0 && self->plugin_text[0]) {
+    self->plugin_text[0] = '\0';
+    self->plugin_badge[0] = '\0';
+    if (self->is_composing && !self->menu_open) {
+      ibus_hkrime_engine_update(self);
+    }
+  }
+  return G_SOURCE_REMOVE;
 }
 
 static void on_footer_plugin_reply(gpointer user_data,
@@ -256,27 +287,143 @@ static void on_footer_plugin_reply(gpointer user_data,
                                    gboolean ok,
                                    const char* text,
                                    const char* badge,
-                                   const char* commit_text) {
+                                   const char* commit_text,
+                                   const char* const* suggestions,
+                                   guint num_suggestions) {
   IBusHkrimeEngine* self = (IBusHkrimeEngine*)user_data;
   if (!self || req_gen != self->plugin_req_gen || !self->is_composing || self->menu_open) {
     return;
   }
+  if (self->plugin_notice_timer) {
+    g_source_remove(self->plugin_notice_timer);
+    self->plugin_notice_timer = 0;
+  }
   self->plugin_pending = FALSE;
+  self->plugin_suggestion_count = 0;
   if (ok && text && *text) {
     g_strlcpy(self->plugin_text, text, sizeof(self->plugin_text));
     g_strlcpy(self->plugin_badge, badge ? badge : "", sizeof(self->plugin_badge));
-    g_strlcpy(self->plugin_commit_text, commit_text ? commit_text : "",
-              sizeof(self->plugin_commit_text));
+    if (suggestions && num_suggestions > 0) {
+      for (guint i = 0; i < num_suggestions && i < HKRIME_FOOTER_MAX_SUGGESTIONS; ++i) {
+        if (suggestions[i] && *suggestions[i]) {
+          g_strlcpy(self->plugin_suggestions[self->plugin_suggestion_count],
+                    suggestions[i], sizeof(self->plugin_suggestions[0]));
+          self->plugin_suggestion_count++;
+        }
+      }
+    }
+    if (self->plugin_suggestion_count == 0 && commit_text && *commit_text) {
+      g_strlcpy(self->plugin_suggestions[0], commit_text, sizeof(self->plugin_suggestions[0]));
+      self->plugin_suggestion_count = 1;
+    }
+    if (self->plugin_suggestion_count > 0) {
+      g_strlcpy(self->plugin_commit_text, self->plugin_suggestions[0],
+                sizeof(self->plugin_commit_text));
+    } else {
+      self->plugin_commit_text[0] = '\0';
+    }
   } else {
-    self->plugin_text[0] = '\0';
-    self->plugin_badge[0] = '\0';
+    g_strlcpy(self->plugin_badge, "提示", sizeof(self->plugin_badge));
+    g_strlcpy(self->plugin_text, "无结果", sizeof(self->plugin_text));
     self->plugin_commit_text[0] = '\0';
+    self->plugin_notice_timer = g_timeout_add(1200, hide_plugin_notice_cb, self);
   }
   ibus_hkrime_engine_update(self);
 }
 
+static void commit_extended_candidate(IBusHkrimeEngine* self, guint ext_idx) {
+  if (!self || ext_idx >= self->plugin_suggestion_count ||
+      !self->plugin_suggestions[ext_idx][0]) {
+    return;
+  }
+  gchar* commit_copy = g_strdup(self->plugin_suggestions[ext_idx]);
+  clear_footer_plugin_state(self);
+  if (self->session) hk_session_reset(self->session);
+  self->page_offset = 0;
+  self->cursor_in_page = 0;
+  ibus_engine_commit_text((IBusEngine*)self, ibus_text_new_from_string(commit_copy));
+  g_free(commit_copy);
+  ibus_hkrime_engine_update(self);
+}
+
+static void clear_predict_state(IBusHkrimeEngine* self) {
+  if (!self) return;
+  self->predict_active = FALSE;
+  self->predict_count = 0;
+  self->predict_cursor = 0;
+}
+
+static void render_predict_panel(IBusHkrimeEngine* self) {
+  if (!self || self->predict_count == 0) return;
+  self->predict_active = TRUE;
+  if (self->predict_cursor >= self->predict_count) self->predict_cursor = 0;
+
+  IBusText* aux = ibus_text_new_from_string("续词联想");
+  ibus_text_append_attribute(aux, IBUS_ATTR_TYPE_FOREGROUND, 0x888888, 0, 4);
+  ibus_engine_update_auxiliary_text((IBusEngine*)self, aux, TRUE);
+  self->aux_visible = TRUE;
+  if (self->preedit_visible) {
+    ibus_engine_hide_preedit_text((IBusEngine*)self);
+    self->preedit_visible = FALSE;
+  }
+
+  ibus_lookup_table_clear(self->table);
+  ibus_lookup_table_set_page_size(self->table, self->predict_count);
+  ibus_lookup_table_set_orientation(self->table, g_ibus_hkrime_settings.lookup_table_orientation);
+  for (guint i = 0; i < self->predict_count; ++i) {
+    ibus_lookup_table_append_candidate(
+        self->table, ibus_text_new_from_string(self->predict_items[i]));
+    gchar lbl[4];
+    g_snprintf(lbl, sizeof(lbl), "%u", i + 1);
+    ibus_lookup_table_set_label(self->table, i, ibus_text_new_from_string(lbl));
+  }
+  ibus_lookup_table_set_cursor_pos(self->table, self->predict_cursor);
+  ibus_engine_update_lookup_table((IBusEngine*)self, self->table, TRUE);
+  self->lookup_visible = TRUE;
+}
+
+static gboolean try_show_predict(IBusHkrimeEngine* self) {
+  if (!self || !self->session || !self->focused || self->disabled ||
+      self->is_composing || self->menu_open) {
+    clear_predict_state(self);
+    return FALSE;
+  }
+  const char* items[5] = {NULL};
+  uint32_t n = hk_session_predict(self->session, items, 5);
+  if (n == 0) {
+    clear_predict_state(self);
+    return FALSE;
+  }
+  if (n > 5) n = 5;
+  self->predict_count = n;
+  self->predict_cursor = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    g_strlcpy(self->predict_items[i], items[i] ? items[i] : "",
+              sizeof(self->predict_items[0]));
+  }
+  render_predict_panel(self);
+  return TRUE;
+}
+
+static void commit_predict_item(IBusHkrimeEngine* self, guint idx) {
+  if (!self || !self->session || idx >= self->predict_count ||
+      !self->predict_items[idx][0]) {
+    return;
+  }
+  gchar* text = g_strdup(self->predict_items[idx]);
+  clear_predict_state(self);
+  hk_session_commit_predict(self->session, text);
+  ibus_engine_commit_text((IBusEngine*)self, ibus_text_new_from_string(text));
+  self->last_commit_time_us = g_get_monotonic_time();
+  g_free(text);
+  if (!try_show_predict(self)) {
+    ibus_hkrime_hide_ui(self);
+  }
+}
+
 static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self) {
   clear_footer_plugin_state(self);
+  clear_predict_state(self);
   if (self->preedit_visible) {
     ibus_engine_hide_preedit_text((IBusEngine*)self);
     self->preedit_visible = FALSE;
@@ -381,17 +528,18 @@ static void render_quick_menu(IBusHkrimeEngine* self) {
     // Tab 1: 开关 (aligned with Android HardwareMenuOverlay & hkrime-win)
     uint32_t f = hk_session_get_flags(self->session);
     gboolean horiz = (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_VERTICAL);
-    gchar* rows[8];
+    gchar* rows[9];
     rows[0] = g_strdup_printf("%s 繁体输出（当前%s）", (f & HK_FLAG_TRADITIONAL) ? "✓" : "○",
                               (f & HK_FLAG_TRADITIONAL) ? "繁体" : "简体");
     rows[1] = g_strdup_printf("%s Emoji 联想", (f & HK_FLAG_EMOJI) ? "✓" : "○");
     rows[2] = g_strdup_printf("%s 颜文字联想", (f & HK_FLAG_KAOMOJI) ? "✓" : "○");
     rows[3] = g_strdup_printf("%s 中英混输", (f & HK_FLAG_ENGLISH_MIX) ? "✓" : "○");
-    rows[4] = g_strdup_printf("候选窗排列：%s", horiz ? "横排" : "竖排");
-    rows[5] = g_strdup_printf("每页候选数：%u 个", g_hkrime_page_size);
-    rows[6] = g_strdup_printf("候选拼音提示：%s", comment_mode_label(g_ibus_hkrime_settings.comment_mode));
-    rows[7] = g_strdup_printf("输入框内显示：%s", inline_mode_label());
-    for (guint i = 0; i < 8; ++i) {
+    rows[4] = g_strdup_printf("%s 续词联想", (f & HK_FLAG_PREDICT) ? "✓" : "○");
+    rows[5] = g_strdup_printf("候选窗排列：%s", horiz ? "横排" : "竖排");
+    rows[6] = g_strdup_printf("每页候选数：%u 个", g_hkrime_page_size);
+    rows[7] = g_strdup_printf("候选拼音提示：%s", comment_mode_label(g_ibus_hkrime_settings.comment_mode));
+    rows[8] = g_strdup_printf("输入框内显示：%s", inline_mode_label());
+    for (guint i = 0; i < 9; ++i) {
       ibus_lookup_table_append_candidate(self->table, ibus_text_new_from_string(rows[i]));
       g_free(rows[i]);
       gchar lbl[4];
@@ -537,25 +685,31 @@ static void activate_quick_menu_item(IBusHkrimeEngine* self, guint idx, gboolean
         break;
       }
       case 4: {
+        gboolean next = !(f & HK_FLAG_PREDICT);
+        hk_session_set_flags(self->session, HK_FLAG_PREDICT, next ? HK_FLAG_PREDICT : 0);
+        hkrime_save_input_bool("predict", next);
+        break;
+      }
+      case 5: {
         gboolean next_horiz = (g_ibus_hkrime_settings.lookup_table_orientation == IBUS_ORIENTATION_VERTICAL);
         hkrime_save_peripheral_pref("horizontal", next_horiz ? "true" : "false");
         break;
       }
-      case 5: {
+      case 6: {
         guint next = (g_hkrime_page_size >= 9) ? 3 : (g_hkrime_page_size + 1);
         gchar buf[8];
         g_snprintf(buf, sizeof(buf), "%u", next);
         hkrime_save_peripheral_pref("page_size", buf);
         break;
       }
-      case 6: {
+      case 7: {
         const char* next =
             (g_ibus_hkrime_settings.comment_mode == COMMENT_MODE_AUTO) ? "off" :
             (g_ibus_hkrime_settings.comment_mode == COMMENT_MODE_OFF) ? "show" : "auto";
         hkrime_save_peripheral_pref("comment_mode", next);
         break;
       }
-      case 7: {
+      case 8: {
         if (!g_ibus_hkrime_settings.embed_preedit_text) {
           hkrime_save_peripheral_pref("inline_preedit", "true");
           hkrime_save_peripheral_pref("preedit_style", "preview");
@@ -724,10 +878,12 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     return;
   }
 
+  gboolean just_committed = FALSE;
   if (snap->commit_text && *snap->commit_text) {
     IBusText* text = ibus_text_new_from_string(snap->commit_text);
     ibus_engine_commit_text((IBusEngine*)self, text);
     self->last_commit_time_us = g_get_monotonic_time();
+    just_committed = TRUE;
   }
 
   if (!snap->is_composing) {
@@ -737,6 +893,11 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     self->page_offset = 0;
     self->cursor_in_page = 0;
     clear_limit_notice(self);
+    clear_footer_plugin_state(self);
+    if (just_committed && try_show_predict(self)) {
+      ibus_hkrime_update_properties(self, snap, FALSE);
+      return;
+    }
     ibus_hkrime_hide_ui(self);
     ibus_hkrime_update_properties(self, snap, FALSE);
     return;
@@ -765,12 +926,15 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     page_badge = g_strdup_printf("\xE2\x80\xB9 %u/%u \xE2\x80\xBA", page_no, page_count);
   }
 
-  // Clamp cursor_in_page before building candidate-aware preedit
+  // Clamp cursor_in_page before building candidate-aware preedit (leave Extended rows unclamped here)
+  const gboolean has_extended_pre =
+      (!self->plugin_pending && self->plugin_suggestion_count > 0 &&
+       g_hkrime_footer_plugin.allow_commit);
   guint avail = (snap->num_candidates > self->page_offset)
       ? (snap->num_candidates - self->page_offset)
       : 0;
   guint shown = avail < page_size ? avail : page_size;
-  if (shown > 0 && self->cursor_in_page >= shown) self->cursor_in_page = 0;
+  if (!has_extended_pre && shown > 0 && self->cursor_in_page >= shown) self->cursor_in_page = 0;
 
   // Build preedit string dynamically for the currently highlighted candidate
   // so browsing competing-syllable single chars (e.g. `shen a` vs `she na`) immediately
@@ -779,13 +943,18 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
       (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW);
   const char* preedit_str = snap->preedit ? snap->preedit : "";
   gchar* footer_owned = NULL;
+  const gboolean has_extended =
+      (!self->plugin_pending && self->plugin_suggestion_count > 0 &&
+       g_hkrime_footer_plugin.allow_commit);
   if (shown > 0 && self->session) {
-    const uint32_t active_idx = self->page_offset + self->cursor_in_page;
+    const uint32_t active_idx = self->page_offset +
+        (self->cursor_in_page < shown ? self->cursor_in_page : 0);
     const char* cand_pre = hk_session_candidate_preedit(self->session, active_idx, preview_mode);
     if (cand_pre && *cand_pre) {
       preedit_str = cand_pre;
     }
-    if (self->plugin_text[0]) {
+    /* Footer is strictly read-only info: pending/notice/non-commit plugin text, or sync GlossDict */
+    if (!has_extended && self->plugin_text[0]) {
       footer_owned = self->plugin_badge[0]
           ? g_strdup_printf("[%s] %s", self->plugin_badge, self->plugin_text)
           : g_strdup(self->plugin_text);
@@ -900,12 +1069,28 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
   g_free(page_badge);
   g_free(footer_owned);
 
-  // Populate lookup table for current page
+  // Populate lookup table for current page (plus ephemeral Extended candidates if active)
+  guint ext_shown = 0;
+  guint normal_shown = shown;
+  if (has_extended) {
+    ext_shown = self->plugin_suggestion_count;
+    if (ext_shown > HKRIME_FOOTER_MAX_SUGGESTIONS) ext_shown = HKRIME_FOOTER_MAX_SUGGESTIONS;
+    if (normal_shown + ext_shown > 9) {
+      normal_shown = (9 > ext_shown) ? (9 - ext_shown) : 0;
+    }
+  }
+  self->ext_normal_shown = normal_shown;
+  self->ext_shown = ext_shown;
+  guint total_rows = normal_shown + ext_shown;
+  if (total_rows > 0 && self->cursor_in_page >= total_rows) {
+    self->cursor_in_page = 0;
+  }
+
   ibus_lookup_table_clear(self->table);
-  ibus_lookup_table_set_page_size(self->table, page_size);
+  ibus_lookup_table_set_page_size(self->table, ext_shown > 0 ? total_rows : page_size);
   ibus_lookup_table_set_orientation(self->table, g_ibus_hkrime_settings.lookup_table_orientation);
 
-  if (shown > 0) {
+  if (total_rows > 0) {
     const gboolean is_horiz =
         (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_VERTICAL);
     const gint cmt_mode = g_ibus_hkrime_settings.comment_mode;
@@ -914,7 +1099,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     gboolean show_cmt[9] = {0};
     float total_horiz_w = 12.0f;
 
-    for (guint i = 0; i < shown && i < 9; ++i) {
+    for (guint i = 0; i < normal_shown && i < 9; ++i) {
       const HkCandidate* c = &snap->candidates[self->page_offset + i];
       const char* disp = c->display_text ? c->display_text : "";
       const char* cmt = resolve_candidate_comment(c);
@@ -942,16 +1127,14 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
       }
     }
     if (is_horiz && cmt_mode == COMMENT_MODE_AUTO && total_horiz_w > max_inner_w) {
-      for (guint i = 0; i < shown && i < 9; ++i) show_cmt[i] = FALSE;
+      for (guint i = 0; i < normal_shown && i < 9; ++i) show_cmt[i] = FALSE;
     }
 
-    for (guint i = 0; i < shown; ++i) {
+    for (guint i = 0; i < normal_shown; ++i) {
       const HkCandidate* c = &snap->candidates[self->page_offset + i];
       const char* raw_disp = c->display_text ? c->display_text : "";
       const char* raw_cmt = resolve_candidate_comment(c);
       const char* cmt = (i < 9 && show_cmt[i] && raw_cmt) ? raw_cmt : NULL;
-      // Preserve full candidate text so GNOME Shell's GPU Clutter marquee in
-      // hkrime-theme@hazukieq can smoothly scroll overflowing items without jitter.
       gchar* disp = g_strdup(raw_disp);
       gchar* item = cmt ? g_strdup_printf("%s %s", disp, cmt) : g_strdup(disp);
       IBusText* cand_text = ibus_text_new_from_string(item);
@@ -967,6 +1150,26 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
       gchar label_buf[4];
       g_snprintf(label_buf, sizeof(label_buf), "%u", i + 1);
       ibus_lookup_table_set_label(self->table, i, ibus_text_new_from_string(label_buf));
+    }
+    /* Append ephemeral Extended candidates (full-width rows with badge comment, 1-9 selectable) */
+    for (guint j = 0; j < ext_shown; ++j) {
+      const guint row = normal_shown + j;
+      const char* ext_txt = self->plugin_suggestions[j];
+      gchar* badge = self->plugin_badge[0] ? g_strdup_printf("[%s]", self->plugin_badge) : NULL;
+      gchar* item = badge ? g_strdup_printf("%s %s", ext_txt, badge) : g_strdup(ext_txt);
+      IBusText* cand_text = ibus_text_new_from_string(item);
+      if (badge) {
+        guint dlen = (guint)g_utf8_strlen(ext_txt, -1);
+        guint total = (guint)g_utf8_strlen(item, -1);
+        ibus_text_append_attribute(cand_text, IBUS_ATTR_TYPE_FOREGROUND,
+                                   0x888888, dlen + 1, total);
+      }
+      g_free(badge);
+      g_free(item);
+      ibus_lookup_table_append_candidate(self->table, cand_text);
+      gchar label_buf[4];
+      g_snprintf(label_buf, sizeof(label_buf), "%u", row + 1);
+      ibus_lookup_table_set_label(self->table, row, ibus_text_new_from_string(label_buf));
     }
     ibus_lookup_table_set_cursor_pos(self->table, self->cursor_in_page);
     ibus_engine_update_lookup_table((IBusEngine*)self, self->table, TRUE);
@@ -1145,23 +1348,43 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     }
     return TRUE;
   }
-  // RFC-0003: Ctrl+Return accepts plugin commit_text when ready & allow_commit=true
-  if (self->is_composing &&
-      (keyval == IBUS_KEY_Return || keyval == IBUS_KEY_KP_Enter) &&
-      (hk_mods & HK_MOD_CTRL) && !(hk_mods & (HK_MOD_ALT | HK_MOD_SUPER)) &&
-      g_hkrime_footer_plugin.allow_commit && self->plugin_commit_text[0]) {
-    gchar* commit_copy = g_strdup(self->plugin_commit_text);
-    clear_footer_plugin_state(self);
-    hk_session_reset(self->session);
-    self->page_offset = 0;
-    self->cursor_in_page = 0;
-    ibus_engine_commit_text((IBusEngine*)self, ibus_text_new_from_string(commit_copy));
-    g_free(commit_copy);
-    ibus_hkrime_engine_update(self);
-    return TRUE;
-  }
   if (hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER)) {
     return FALSE;
+  }
+
+  if (self->predict_active && !self->is_composing && !self->menu_open) {
+    const gboolean no_mods = !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER | HK_MOD_SHIFT));
+    const gboolean is_vert =
+        (g_ibus_hkrime_settings.lookup_table_orientation != IBUS_ORIENTATION_HORIZONTAL);
+    if (keyval == IBUS_KEY_Escape) {
+      clear_predict_state(self);
+      ibus_hkrime_hide_ui(self);
+      return TRUE;
+    }
+    if (no_mods && ((is_vert && keyval == IBUS_KEY_Down) || (!is_vert && keyval == IBUS_KEY_Right))) {
+      self->predict_cursor = (self->predict_cursor + 1) % self->predict_count;
+      render_predict_panel(self);
+      return TRUE;
+    }
+    if (no_mods && ((is_vert && keyval == IBUS_KEY_Up) || (!is_vert && keyval == IBUS_KEY_Left))) {
+      self->predict_cursor = (self->predict_cursor + self->predict_count - 1) % self->predict_count;
+      render_predict_panel(self);
+      return TRUE;
+    }
+    if (no_mods && (keyval == IBUS_KEY_space || keyval == IBUS_KEY_Return || keyval == IBUS_KEY_KP_Enter)) {
+      commit_predict_item(self, self->predict_cursor);
+      return TRUE;
+    }
+    if (no_mods && keyval >= '1' && keyval <= '5') {
+      guint pidx = (guint)(keyval - '1');
+      if (pidx < self->predict_count) {
+        commit_predict_item(self, pidx);
+        return TRUE;
+      }
+    }
+    /* Any other key dismisses Predict cleanly and falls through to normal input */
+    clear_predict_state(self);
+    ibus_hkrime_hide_ui(self);
   }
 
   // Aligned with Android: immediate Backspace after an accidental commit triggers
@@ -1228,8 +1451,9 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
           ? (self->last_num_candidates - self->page_offset)
           : 0;
       guint shown = avail < page_size ? avail : page_size;
-      if (self->cursor_in_page + 1 < shown) {
-        clear_footer_plugin_state(self);
+      guint total_rows = self->ext_shown > 0 ? (self->ext_normal_shown + self->ext_shown) : shown;
+      if (self->cursor_in_page + 1 < total_rows) {
+        if (self->ext_shown == 0) clear_footer_plugin_state(self);
         self->cursor_in_page++;
         ibus_hkrime_engine_update(self);
       } else if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
@@ -1242,7 +1466,7 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     }
     if (want_prev_cand) {
       if (self->cursor_in_page > 0) {
-        clear_footer_plugin_state(self);
+        if (self->ext_shown == 0) clear_footer_plugin_state(self);
         self->cursor_in_page--;
         ibus_hkrime_engine_update(self);
       } else if (self->page_offset >= page_size) {
@@ -1253,7 +1477,7 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
       }
       return TRUE;
     }
-    /* RFC-0003: Explicit trigger key (default Tab) fires async footer plugin query */
+    /* RFC-0003: Explicit trigger key (default Tab) fires async plugin query and inserts Extended rows */
     if (g_hkrime_footer_plugin.enabled && g_hkrime_footer_plugin.socket_path[0] &&
         !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER | HK_MOD_SHIFT)) &&
         ((!g_ascii_strcasecmp(g_hkrime_footer_plugin.trigger_key, "tab") &&
@@ -1261,13 +1485,17 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
          (!g_ascii_strcasecmp(g_hkrime_footer_plugin.trigger_key, "f2") &&
           keyval == IBUS_KEY_F2)) &&
         !hk_session_is_awaiting_tone(self->session)) {
-      const uint32_t active_idx = self->page_offset + self->cursor_in_page;
+      const uint32_t active_idx = self->page_offset +
+          (self->ext_shown > 0 && self->cursor_in_page >= self->ext_normal_shown
+               ? 0 : self->cursor_in_page);
       HkCandidateContext ctx = {0};
       if (hk_session_candidate_context(self->session, active_idx, &ctx) && !ctx.is_private) {
         const uint64_t gen = ++self->plugin_req_gen;
         self->plugin_pending = TRUE;
+        self->plugin_suggestion_count = 0;
+        self->ext_shown = 0;
         g_strlcpy(self->plugin_text, "处理中…", sizeof(self->plugin_text));
-        g_strlcpy(self->plugin_badge, "AI", sizeof(self->plugin_badge));
+        g_strlcpy(self->plugin_badge, "工具", sizeof(self->plugin_badge));
         self->plugin_commit_text[0] = '\0';
         hkrime_footer_plugin_query_async(
             g_hkrime_footer_plugin.socket_path,
@@ -1278,29 +1506,23 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
         return TRUE;
       }
     }
-    /* Any other composing key cancels pending/active plugin footer */
-    clear_footer_plugin_state(self);
-    if (keyval == IBUS_KEY_space) {
-      const uint32_t target = self->page_offset + self->cursor_in_page;
-      const gint64 t0_us = g_get_monotonic_time();
-      const bool ok = hk_session_select_candidate(self->session, target);
-      const gint64 t1_us = g_get_monotonic_time();
-      if (ok) {
-        self->page_offset = 0;
-        self->cursor_in_page = 0;
-        ibus_hkrime_engine_update(self);
-      }
-      const gint64 t2_us = g_get_monotonic_time();
-      hkrime_ibus_log("select", "src=space idx=%u ok=%d composing=%d sel=%.2f upd=%.2f ms=%.2f",
-                      target, (int)ok, (int)self->is_composing,
-                      (double)(t1_us - t0_us) / 1000.0,
-                      (double)(t2_us - t1_us) / 1000.0,
-                      (double)(t2_us - t0_us) / 1000.0);
+    /* Space or Return on a highlighted Extended row commits it directly */
+    if (self->ext_shown > 0 && self->cursor_in_page >= self->ext_normal_shown &&
+        (keyval == IBUS_KEY_space || keyval == IBUS_KEY_Return || keyval == IBUS_KEY_KP_Enter)) {
+      commit_extended_candidate(self, self->cursor_in_page - self->ext_normal_shown);
       return TRUE;
     }
+    /* Digit keys 1..9: select normal candidate or in-page Extended candidate (reset to 1..page_size on page turn) */
     if (keyval >= '1' && keyval <= '9') {
       guint idx = (guint)(keyval - '1');
-      if (idx < page_size) {
+      if (self->ext_shown > 0 && idx >= self->ext_normal_shown &&
+          idx < self->ext_normal_shown + self->ext_shown) {
+        commit_extended_candidate(self, idx - self->ext_normal_shown);
+        return TRUE;
+      }
+      guint max_normal = self->ext_shown > 0 ? self->ext_normal_shown : page_size;
+      clear_footer_plugin_state(self);
+      if (idx < max_normal) {
         const uint32_t target = self->page_offset + idx;
         const gint64 t0_us = g_get_monotonic_time();
         const bool ok = hk_session_select_candidate(self->session, target);
@@ -1317,6 +1539,33 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
                         (double)(t2_us - t1_us) / 1000.0,
                         (double)(t2_us - t0_us) / 1000.0);
       }
+      return TRUE;
+    }
+    /* Any other non-modifier composing key clears ephemeral Extended / Footer state */
+    if (keyval != IBUS_KEY_Control_L && keyval != IBUS_KEY_Control_R &&
+        keyval != IBUS_KEY_Shift_L && keyval != IBUS_KEY_Shift_R &&
+        keyval != IBUS_KEY_Alt_L && keyval != IBUS_KEY_Alt_R &&
+        keyval != IBUS_KEY_Super_L && keyval != IBUS_KEY_Super_R &&
+        keyval != IBUS_KEY_Meta_L && keyval != IBUS_KEY_Meta_R &&
+        keyval != IBUS_KEY_Caps_Lock) {
+      clear_footer_plugin_state(self);
+    }
+    if (keyval == IBUS_KEY_space) {
+      const uint32_t target = self->page_offset + self->cursor_in_page;
+      const gint64 t0_us = g_get_monotonic_time();
+      const bool ok = hk_session_select_candidate(self->session, target);
+      const gint64 t1_us = g_get_monotonic_time();
+      if (ok) {
+        self->page_offset = 0;
+        self->cursor_in_page = 0;
+        ibus_hkrime_engine_update(self);
+      }
+      const gint64 t2_us = g_get_monotonic_time();
+      hkrime_ibus_log("select", "src=space idx=%u ok=%d composing=%d sel=%.2f upd=%.2f ms=%.2f",
+                      target, (int)ok, (int)self->is_composing,
+                      (double)(t1_us - t0_us) / 1000.0,
+                      (double)(t2_us - t1_us) / 1000.0,
+                      (double)(t2_us - t0_us) / 1000.0);
       return TRUE;
     }
   }
@@ -1581,6 +1830,7 @@ static void ibus_hkrime_engine_disable(IBusEngine* engine) {
   self->cursor_in_page = 0;
   cancel_focus_out_boundary(self);
   clear_limit_notice(self);
+  clear_footer_plugin_state(self);
   if (self->session) {
     hk_session_editor_boundary(self->session);
   }
@@ -1595,6 +1845,7 @@ static void ibus_hkrime_engine_page_up(IBusEngine* engine) {
   if (!self->focused || self->disabled || !self->lookup_visible || self->menu_open) return;
   guint page_size = g_hkrime_page_size;
   if (self->page_offset >= page_size) {
+    clear_footer_plugin_state(self);
     self->page_offset -= page_size;
     self->cursor_in_page = 0;
     ibus_hkrime_engine_update(self);
@@ -1607,6 +1858,7 @@ static void ibus_hkrime_engine_page_down(IBusEngine* engine) {
   guint page_size = g_hkrime_page_size;
   if (self->last_num_candidates <= self->page_offset + page_size && !self->last_has_more)
     return;
+  clear_footer_plugin_state(self);
   self->page_offset += page_size;
   self->cursor_in_page = 0;
   ibus_hkrime_engine_update(self);
@@ -1624,7 +1876,18 @@ static void ibus_hkrime_engine_candidate_clicked(IBusEngine* engine,
     activate_quick_menu_item(self, index, FALSE);
     return;
   }
-  if (!self->session || index >= g_hkrime_page_size ||
+  if (self->predict_active && index < self->predict_count) {
+    commit_predict_item(self, index);
+    return;
+  }
+  if (self->ext_shown > 0 && index >= self->ext_normal_shown &&
+      index < self->ext_normal_shown + self->ext_shown) {
+    commit_extended_candidate(self, index - self->ext_normal_shown);
+    return;
+  }
+  guint max_normal = self->ext_shown > 0 ? self->ext_normal_shown : g_hkrime_page_size;
+  clear_footer_plugin_state(self);
+  if (!self->session || index >= max_normal ||
       self->page_offset + index >= self->last_num_candidates) return;
   const uint32_t target = self->page_offset + index;
   const gint64 t0_us = g_get_monotonic_time();
@@ -2011,6 +2274,7 @@ static void ibus_hkrime_engine_destroy(IBusHkrimeEngine* self) {
   }
   cancel_focus_out_boundary(self);
   clear_limit_notice(self);
+  clear_footer_plugin_state(self);
   if (self->session) {
     hk_session_destroy(self->session);
     self->session = NULL;
