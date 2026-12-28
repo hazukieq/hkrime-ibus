@@ -534,7 +534,9 @@ static void render_quick_menu(IBusHkrimeEngine* self) {
     rows[1] = g_strdup_printf("%s Emoji 联想", (f & HK_FLAG_EMOJI) ? "✓" : "○");
     rows[2] = g_strdup_printf("%s 颜文字联想", (f & HK_FLAG_KAOMOJI) ? "✓" : "○");
     rows[3] = g_strdup_printf("%s 中英混输", (f & HK_FLAG_ENGLISH_MIX) ? "✓" : "○");
-    rows[4] = g_strdup_printf("%s 续词联想", (f & HK_FLAG_PREDICT) ? "✓" : "○");
+    const char* pm_label = g_strcmp0(g_hkrime_predict_mode, "auto") == 0 ? "自动弹窗"
+                           : (g_strcmp0(g_hkrime_predict_mode, "tab") == 0 ? "Tab 触发" : "关闭");
+    rows[4] = g_strdup_printf("长句联想：%s", pm_label);
     rows[5] = g_strdup_printf("候选窗排列：%s", horiz ? "横排" : "竖排");
     rows[6] = g_strdup_printf("每页候选数：%u 个", g_hkrime_page_size);
     rows[7] = g_strdup_printf("候选拼音提示：%s", comment_mode_label(g_ibus_hkrime_settings.comment_mode));
@@ -685,9 +687,12 @@ static void activate_quick_menu_item(IBusHkrimeEngine* self, guint idx, gboolean
         break;
       }
       case 4: {
-        gboolean next = !(f & HK_FLAG_PREDICT);
-        hk_session_set_flags(self->session, HK_FLAG_PREDICT, next ? HK_FLAG_PREDICT : 0);
-        hkrime_save_input_bool("predict", next);
+        const char* next_mode = g_strcmp0(g_hkrime_predict_mode, "off") == 0 ? "tab"
+                                : (g_strcmp0(g_hkrime_predict_mode, "tab") == 0 ? "auto" : "off");
+        gboolean auto_on = (g_strcmp0(next_mode, "auto") == 0);
+        hk_session_set_flags(self->session, HK_FLAG_PREDICT, auto_on ? HK_FLAG_PREDICT : 0);
+        hkrime_save_input_str("predict_mode", next_mode);
+        hkrime_save_input_bool("predict", auto_on);
         break;
       }
       case 5: {
@@ -1361,7 +1366,8 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
       ibus_hkrime_hide_ui(self);
       return TRUE;
     }
-    if (no_mods && ((is_vert && keyval == IBUS_KEY_Down) || (!is_vert && keyval == IBUS_KEY_Right))) {
+    if (no_mods && ((is_vert && keyval == IBUS_KEY_Down) || (!is_vert && keyval == IBUS_KEY_Right) ||
+                    keyval == IBUS_KEY_Tab)) {
       self->predict_cursor = (self->predict_cursor + 1) % self->predict_count;
       render_predict_panel(self);
       return TRUE;
@@ -1476,6 +1482,48 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
         ibus_hkrime_engine_update(self);
       }
       return TRUE;
+    }
+    /* Built-in on-device Smart Compose via Tab while composing (only when predict_mode == "tab"):
+       for non-ASCII (Chinese) candidates, dynamically inserts full-sentence completions into
+       the current candidate popup; pure-ASCII tool triggers (e.g. ip/mem/bat) fall through
+       to the RFC-0003 footer plugin below. */
+    if (keyval == IBUS_KEY_Tab &&
+        !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER | HK_MOD_SHIFT)) &&
+        !hk_session_is_awaiting_tone(self->session) &&
+        g_strcmp0(g_hkrime_predict_mode, "tab") == 0) {
+      const uint32_t active_idx = self->page_offset +
+          (self->ext_shown > 0 && self->cursor_in_page >= self->ext_normal_shown
+               ? 0 : self->cursor_in_page);
+      const HkSnapshot* snap = hk_session_snapshot(self->session, active_idx + 1);
+      if (snap && active_idx < snap->num_candidates &&
+          snap->candidates[active_idx].raw_text && snap->candidates[active_idx].raw_text[0]) {
+        const char* base_text = snap->candidates[active_idx].raw_text;
+        gboolean has_non_ascii = FALSE;
+        for (const unsigned char* p = (const unsigned char*)base_text; *p; ++p) {
+          if (*p >= 0x80) { has_non_ascii = TRUE; break; }
+        }
+        if (has_non_ascii) {
+          const char* items[4] = {NULL};
+          const uint32_t n = hk_session_predict_for_text(self->session, base_text, items, 3);
+          if (n > 0) {
+            self->plugin_pending = FALSE;
+            self->plugin_suggestion_count = 0;
+            g_strlcpy(self->plugin_badge, "联想", sizeof(self->plugin_badge));
+            self->plugin_text[0] = '\0';
+            self->plugin_commit_text[0] = '\0';
+            for (uint32_t i = 0; i < n && self->plugin_suggestion_count < HKRIME_FOOTER_MAX_SUGGESTIONS; ++i) {
+              if (!items[i] || !items[i][0]) continue;
+              g_snprintf(self->plugin_suggestions[self->plugin_suggestion_count],
+                         sizeof(self->plugin_suggestions[0]), "%s%s", base_text, items[i]);
+              self->plugin_suggestion_count++;
+            }
+            if (self->plugin_suggestion_count > 0) {
+              ibus_hkrime_engine_update(self);
+              return TRUE;
+            }
+          }
+        }
+      }
     }
     /* RFC-0003: Explicit trigger key (default Tab) fires async plugin query and inserts Extended rows */
     if (g_hkrime_footer_plugin.enabled && g_hkrime_footer_plugin.socket_path[0] &&

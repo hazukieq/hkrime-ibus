@@ -121,6 +121,8 @@ void SaveConfigTable() {
 }  // namespace
 
 extern "C" {
+
+char g_hkrime_predict_mode[16] = "off";
 HkrimeFooterPluginConfig g_hkrime_footer_plugin = {
     FALSE, "", "tab", 2500, FALSE,
 };
@@ -285,7 +287,13 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   const bool kaomoji = GetBool(inp, "kaomoji").value_or(true);
   const bool custom_phrase = GetBool(inp, "custom_phrase").value_or(true);
   const bool english_mix = GetBool(inp, "english_mix").value_or(true);
-  const bool predict = GetBool(inp, "predict").value_or(false);
+  const bool legacy_predict = GetBool(inp, "predict").value_or(false);
+  std::string predict_mode = GetString(inp, "predict_mode").value_or(legacy_predict ? "auto" : "off");
+  if (predict_mode != "auto" && predict_mode != "tab" && predict_mode != "off") {
+    predict_mode = "off";
+  }
+  g_strlcpy(g_hkrime_predict_mode, predict_mode.c_str(), sizeof(g_hkrime_predict_mode));
+  const bool predict = (predict_mode == "auto");
   const bool auto_space = GetBool(per_schema, "auto_space")
       .value_or(GetBool(inp, "auto_space").value_or(true));
   const std::string tone_mode = GetString(per_schema, "tone_display_mode")
@@ -406,6 +414,20 @@ void hkrime_save_input_bool(const char* key, gboolean value) {
   }
   if (toml::table* inp = g_config["input"].as_table()) {
     inp->insert_or_assign(key, value ? true : false);
+  }
+  SaveConfigTable();
+}
+
+void hkrime_save_input_str(const char* key, const char* value) {
+  if (!key || !*key || !value) return;
+  if (!g_config["input"].is_table()) {
+    g_config.insert_or_assign("input", toml::table{});
+  }
+  if (toml::table* inp = g_config["input"].as_table()) {
+    inp->insert_or_assign(key, std::string(value));
+  }
+  if (std::strcmp(key, "predict_mode") == 0) {
+    g_strlcpy(g_hkrime_predict_mode, value, sizeof(g_hkrime_predict_mode));
   }
   SaveConfigTable();
 }

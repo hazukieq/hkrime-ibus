@@ -1112,6 +1112,18 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
             nav.append(item)
             self._page_rows[key] = item.get_parent()
 
+        state_file = user_config_dir() / "setup_state.json"
+        self._restoring_page = True
+
+        def save_last_page(page_key: str) -> None:
+            if self._restoring_page:
+                return
+            try:
+                state_file.parent.mkdir(parents=True, exist_ok=True)
+                state_file.write_text(json.dumps({"last_page": page_key}), encoding="utf-8")
+            except OSError:
+                pass
+
         def select(_nav, row):
             if row is not None:
                 self._close_detail()
@@ -1121,6 +1133,7 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                 self._footer.set_visible(key in ("input", "popup", "schemes") or self._apply.get_sensitive())
                 if key == "schemes":
                     self._request_schema()
+                save_last_page(key)
 
         nav.connect("row-selected", select)
         nav.connect("row-activated", lambda _, row: self._close_detail()
@@ -1141,7 +1154,14 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
         self._footer = footer
         self._set_dirty(False)
         initial = "popup" if self._schemas_ready and self._models_ready else "resources"
+        try:
+            saved = json.loads(state_file.read_text(encoding="utf-8")).get("last_page", "")
+            if saved in self._page_rows:
+                initial = saved
+        except Exception:
+            pass
         nav.select_row(self._page_rows[initial])
+        self._restoring_page = False
 
     def _set_dirty(self, dirty: bool) -> None:
         self._apply.set_sensitive(dirty)
@@ -1488,13 +1508,13 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
         group = Adw.PreferencesGroup(title="输入辅助")
         page.add(group)
         features = [
-            ("Emoji 联想", "emoji", "☺", "amber", "😊  🎉", "在候选中显示匹配的表情符号"),
-            ("颜文字联想", "kaomoji", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字"),
-            ("中英混输", "english_mix", "En", "mint", "WiFi / GitHub", "在候选中附带英文单词（关闭后仅保留中文）"),
-            ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.tsv", "按自定义编码输入固定短语"),
-            ("快捷菜单", "quick_menu", "单", "purple", "Ctrl+Alt+/ · F4", "开启或关闭悬浮快捷设置菜单热键"),
+            ("Emoji 联想", "emoji", "☺", "amber", "😊  🎉", "在候选中显示匹配的表情符号", True),
+            ("颜文字联想", "kaomoji", "ツ", "coral", "( ˶ᵔ ᵕ ᵔ˶ )", "在候选中显示颜文字", True),
+            ("中英混输", "english_mix", "En", "mint", "WiFi / GitHub", "在候选中附带英文单词（关闭后仅保留中文）", True),
+            ("自定义短语", "custom_phrase", "短", "azure", "custom_phrase.tsv", "按自定义编码输入固定短语", True),
+            ("快捷菜单", "quick_menu", "单", "purple", "Ctrl+Alt+/ · F4", "开启或关闭悬浮快捷设置菜单热键", True),
         ]
-        for title, key, symbol, color, example, hint in features:
+        for title, key, symbol, color, example, hint, default_on in features:
             row = Adw.ActionRow(title=title)
             group.add(row)
             row.set_tooltip_text(hint)
@@ -1505,10 +1525,27 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                 demo.add_css_class("emoji")
             row.add_suffix(demo)
             key = "input/" + key
-            switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=read_bool(self._patch, key, True))
+            switch = Gtk.Switch(valign=Gtk.Align.CENTER, active=read_bool(self._patch, key, default_on))
             switch.connect("notify::active", lambda sw, _p, k=key: self._set_key(k, sw.get_active()))
             row.add_suffix(switch)
             row.set_activatable_widget(switch)
+
+        predict_modes = [("off", "关闭"), ("tab", "Tab 触发"), ("auto", "自动弹窗")]
+        cur_pm = read_str(self._patch, "input/predict_mode", "")
+        if cur_pm not in ("off", "tab", "auto"):
+            cur_pm = "auto" if read_bool(self._patch, "input/predict", False) else "off"
+        pm_row = Adw.ComboRow(title="长句联想", subtitle="关闭 / 编码态按 Tab 插入 / 上屏后自动弹窗")
+        pm_row.add_prefix(badge("联", "azure"))
+        pm_row.set_model(Gtk.StringList.new([lbl for _, lbl in predict_modes]))
+        pm_row.set_selected([k for k, _ in predict_modes].index(cur_pm))
+        def on_predict_mode(cr, _p):
+            idx = cr.get_selected()
+            if 0 <= idx < len(predict_modes):
+                mode = predict_modes[idx][0]
+                self._set_key("input/predict_mode", mode)
+                self._set_key("input/predict", mode == "auto")
+        pm_row.connect("notify::selected", on_predict_mode)
+        group.add(pm_row)
 
         storage = Adw.PreferencesGroup(title="本地资源")
         page.add(storage)
