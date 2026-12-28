@@ -151,6 +151,13 @@ struct _IBusHkrimeEngine {
   char menu_theme_ids[16][128];
   guint menu_theme_count;
   char current_schema[128];
+
+  /* RFC-0003 async footer plugin state (cleared on any key/cursor/reset) */
+  uint64_t plugin_req_gen;
+  gboolean plugin_pending;
+  char plugin_text[512];
+  char plugin_badge[64];
+  char plugin_commit_text[256];
 };
 
 #define HKRIME_MAX_CODE_LENGTH 48
@@ -235,7 +242,41 @@ static void show_limit_notice(IBusHkrimeEngine* self) {
   ibus_hkrime_engine_update(self);
 }
 
+static void clear_footer_plugin_state(IBusHkrimeEngine* self) {
+  if (!self) return;
+  self->plugin_req_gen++;
+  self->plugin_pending = FALSE;
+  self->plugin_text[0] = '\0';
+  self->plugin_badge[0] = '\0';
+  self->plugin_commit_text[0] = '\0';
+}
+
+static void on_footer_plugin_reply(gpointer user_data,
+                                   uint64_t req_gen,
+                                   gboolean ok,
+                                   const char* text,
+                                   const char* badge,
+                                   const char* commit_text) {
+  IBusHkrimeEngine* self = (IBusHkrimeEngine*)user_data;
+  if (!self || req_gen != self->plugin_req_gen || !self->is_composing || self->menu_open) {
+    return;
+  }
+  self->plugin_pending = FALSE;
+  if (ok && text && *text) {
+    g_strlcpy(self->plugin_text, text, sizeof(self->plugin_text));
+    g_strlcpy(self->plugin_badge, badge ? badge : "", sizeof(self->plugin_badge));
+    g_strlcpy(self->plugin_commit_text, commit_text ? commit_text : "",
+              sizeof(self->plugin_commit_text));
+  } else {
+    self->plugin_text[0] = '\0';
+    self->plugin_badge[0] = '\0';
+    self->plugin_commit_text[0] = '\0';
+  }
+  ibus_hkrime_engine_update(self);
+}
+
 static void ibus_hkrime_hide_ui(IBusHkrimeEngine* self) {
+  clear_footer_plugin_state(self);
   if (self->preedit_visible) {
     ibus_engine_hide_preedit_text((IBusEngine*)self);
     self->preedit_visible = FALSE;
@@ -737,18 +778,27 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
   const gboolean preview_mode =
       (g_ibus_hkrime_settings.preedit_style == PREEDIT_STYLE_PREVIEW);
   const char* preedit_str = snap->preedit ? snap->preedit : "";
-  const char* active_gloss = NULL;
+  gchar* footer_owned = NULL;
   if (shown > 0 && self->session) {
     const uint32_t active_idx = self->page_offset + self->cursor_in_page;
     const char* cand_pre = hk_session_candidate_preedit(self->session, active_idx, preview_mode);
     if (cand_pre && *cand_pre) {
       preedit_str = cand_pre;
     }
-    const char* g = hk_session_candidate_gloss(self->session, active_idx);
-    if (g && *g) active_gloss = g;
+    if (self->plugin_text[0]) {
+      footer_owned = self->plugin_badge[0]
+          ? g_strdup_printf("[%s] %s", self->plugin_badge, self->plugin_text)
+          : g_strdup(self->plugin_text);
+    } else {
+      HkFooterResult ftr = {0};
+      if (hk_session_candidate_footer(self->session, active_idx, &ftr) && ftr.text && *ftr.text) {
+        footer_owned = g_strdup(ftr.text);
+      }
+    }
   } else if (preview_mode && snap->num_candidates > 0 && snap->candidates[0].display_text) {
     preedit_str = snap->candidates[0].display_text;
   }
+  const char* active_gloss = footer_owned;
 
   IBusText* preedit_text = ibus_text_new_from_string(preedit_str);
   guint char_len = (guint)g_utf8_strlen(preedit_str, -1);
@@ -848,6 +898,7 @@ static void ibus_hkrime_engine_update(IBusHkrimeEngine* self) {
     }
   }
   g_free(page_badge);
+  g_free(footer_owned);
 
   // Populate lookup table for current page
   ibus_lookup_table_clear(self->table);
@@ -1094,6 +1145,21 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     }
     return TRUE;
   }
+  // RFC-0003: Ctrl+Return accepts plugin commit_text when ready & allow_commit=true
+  if (self->is_composing &&
+      (keyval == IBUS_KEY_Return || keyval == IBUS_KEY_KP_Enter) &&
+      (hk_mods & HK_MOD_CTRL) && !(hk_mods & (HK_MOD_ALT | HK_MOD_SUPER)) &&
+      g_hkrime_footer_plugin.allow_commit && self->plugin_commit_text[0]) {
+    gchar* commit_copy = g_strdup(self->plugin_commit_text);
+    clear_footer_plugin_state(self);
+    hk_session_reset(self->session);
+    self->page_offset = 0;
+    self->cursor_in_page = 0;
+    ibus_engine_commit_text((IBusEngine*)self, ibus_text_new_from_string(commit_copy));
+    g_free(commit_copy);
+    ibus_hkrime_engine_update(self);
+    return TRUE;
+  }
   if (hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER)) {
     return FALSE;
   }
@@ -1141,6 +1207,7 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
 
     if (want_next_page) {
       if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
+        clear_footer_plugin_state(self);
         self->page_offset += page_size;
         self->cursor_in_page = 0;
         ibus_hkrime_engine_update(self);
@@ -1149,6 +1216,7 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     }
     if (want_prev_page) {
       if (self->page_offset >= page_size) {
+        clear_footer_plugin_state(self);
         self->page_offset -= page_size;
         self->cursor_in_page = 0;
         ibus_hkrime_engine_update(self);
@@ -1161,9 +1229,11 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
           : 0;
       guint shown = avail < page_size ? avail : page_size;
       if (self->cursor_in_page + 1 < shown) {
+        clear_footer_plugin_state(self);
         self->cursor_in_page++;
         ibus_hkrime_engine_update(self);
       } else if (self->last_num_candidates > self->page_offset + page_size || self->last_has_more) {
+        clear_footer_plugin_state(self);
         self->page_offset += page_size;
         self->cursor_in_page = 0;
         ibus_hkrime_engine_update(self);
@@ -1172,15 +1242,44 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
     }
     if (want_prev_cand) {
       if (self->cursor_in_page > 0) {
+        clear_footer_plugin_state(self);
         self->cursor_in_page--;
         ibus_hkrime_engine_update(self);
       } else if (self->page_offset >= page_size) {
+        clear_footer_plugin_state(self);
         self->page_offset -= page_size;
         self->cursor_in_page = page_size - 1;
         ibus_hkrime_engine_update(self);
       }
       return TRUE;
     }
+    /* RFC-0003: Explicit trigger key (default Tab) fires async footer plugin query */
+    if (g_hkrime_footer_plugin.enabled && g_hkrime_footer_plugin.socket_path[0] &&
+        !(hk_mods & (HK_MOD_CTRL | HK_MOD_ALT | HK_MOD_SUPER | HK_MOD_SHIFT)) &&
+        ((!g_ascii_strcasecmp(g_hkrime_footer_plugin.trigger_key, "tab") &&
+          keyval == IBUS_KEY_Tab) ||
+         (!g_ascii_strcasecmp(g_hkrime_footer_plugin.trigger_key, "f2") &&
+          keyval == IBUS_KEY_F2)) &&
+        !hk_session_is_awaiting_tone(self->session)) {
+      const uint32_t active_idx = self->page_offset + self->cursor_in_page;
+      HkCandidateContext ctx = {0};
+      if (hk_session_candidate_context(self->session, active_idx, &ctx) && !ctx.is_private) {
+        const uint64_t gen = ++self->plugin_req_gen;
+        self->plugin_pending = TRUE;
+        g_strlcpy(self->plugin_text, "处理中…", sizeof(self->plugin_text));
+        g_strlcpy(self->plugin_badge, "AI", sizeof(self->plugin_badge));
+        self->plugin_commit_text[0] = '\0';
+        hkrime_footer_plugin_query_async(
+            g_hkrime_footer_plugin.socket_path,
+            g_hkrime_footer_plugin.timeout_ms,
+            gen, &ctx, on_footer_plugin_reply,
+            g_object_ref(self), g_object_unref);
+        ibus_hkrime_engine_update(self);
+        return TRUE;
+      }
+    }
+    /* Any other composing key cancels pending/active plugin footer */
+    clear_footer_plugin_state(self);
     if (keyval == IBUS_KEY_space) {
       const uint32_t target = self->page_offset + self->cursor_in_page;
       const gint64 t0_us = g_get_monotonic_time();

@@ -54,6 +54,7 @@ add_executable(ibus-engine-hkrime
   hkrime_core_engine.c
   hkrime_core_settings.c
   hkrime_core_config.cc
+  hkrime_footer_plugin.cc
 )
 target_link_libraries(ibus-engine-hkrime
   ${IBus_LIBRARIES}

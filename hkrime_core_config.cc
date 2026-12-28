@@ -120,6 +120,12 @@ void SaveConfigTable() {
 
 }  // namespace
 
+extern "C" {
+HkrimeFooterPluginConfig g_hkrime_footer_plugin = {
+    FALSE, "", "tab", 2500, FALSE,
+};
+}
+
 void hkrime_read_preferences(HkEngine* engine) {
   g_config = LoadToml("config.toml");
 
@@ -211,6 +217,45 @@ void hkrime_read_preferences(HkEngine* engine) {
     if (active.empty() && !g_enabled.empty()) active = g_enabled.front();
   }
   g_strlcpy(g_hkrime_default_schema, active.c_str(), sizeof(g_hkrime_default_schema));
+
+  // RFC-0003: Footer async plugin configuration (`[footer_plugin]` + env overrides for testing)
+  g_hkrime_footer_plugin = {FALSE, "", "tab", 2500, FALSE};
+  std::string endpoint = "footer_helper";
+  if (const toml::table* fp = GetSubTable(g_config, "footer_plugin")) {
+    g_hkrime_footer_plugin.enabled = GetBool(fp, "enabled").value_or(false) ? TRUE : FALSE;
+    if (auto ep = GetString(fp, "endpoint"); ep && !ep->empty()) endpoint = *ep;
+    if (auto tk = GetString(fp, "trigger_key"); tk && !tk->empty()) {
+      g_strlcpy(g_hkrime_footer_plugin.trigger_key, tk->c_str(),
+                sizeof(g_hkrime_footer_plugin.trigger_key));
+    }
+    if (auto tmo = GetInt(fp, "timeout_ms")) {
+      int64_t clamped = std::clamp<int64_t>(*tmo, 200, 10000);
+      g_hkrime_footer_plugin.timeout_ms = static_cast<guint>(clamped);
+    }
+    g_hkrime_footer_plugin.allow_commit =
+        GetBool(fp, "allow_commit").value_or(false) ? TRUE : FALSE;
+  }
+  if (const char* env_sock = g_getenv("HKRIME_FOOTER_PLUGIN_SOCK"); env_sock && *env_sock) {
+    g_hkrime_footer_plugin.enabled = TRUE;
+    endpoint = env_sock;
+  }
+  if (const char* env_commit = g_getenv("HKRIME_FOOTER_PLUGIN_ALLOW_COMMIT");
+      env_commit && (!strcmp(env_commit, "1") || !strcmp(env_commit, "true"))) {
+    g_hkrime_footer_plugin.allow_commit = TRUE;
+  }
+  if (!endpoint.empty()) {
+    if (endpoint[0] == '/') {
+      g_strlcpy(g_hkrime_footer_plugin.socket_path, endpoint.c_str(),
+                sizeof(g_hkrime_footer_plugin.socket_path));
+    } else {
+      const char* rdir = g_get_user_runtime_dir();
+      gchar* sp = g_build_filename(rdir ? rdir : "/tmp", "hkrime", "plugins",
+                                   (endpoint + ".sock").c_str(), NULL);
+      g_strlcpy(g_hkrime_footer_plugin.socket_path, sp,
+                sizeof(g_hkrime_footer_plugin.socket_path));
+      g_free(sp);
+    }
+  }
 }
 
 gboolean hkrime_schema_enabled(const char* id) {

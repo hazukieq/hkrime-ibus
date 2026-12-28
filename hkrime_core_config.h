@@ -2,10 +2,12 @@
 
 #include <glib.h>
 #include "hkrime/core_c_api.h"
+#include "hkrime_footer_plugin.h"
 
 G_BEGIN_DECLS
 extern guint g_hkrime_page_size;
 extern char g_hkrime_default_schema[128];
+extern HkrimeFooterPluginConfig g_hkrime_footer_plugin;
 const char* hkrime_user_data_dir(void);
 void hkrime_read_preferences(HkEngine* engine);
 gboolean hkrime_schema_enabled(const char* id);
