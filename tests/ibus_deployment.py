@@ -119,6 +119,6 @@ if __name__ == '__main__':
             dest = Path(tmp) / 'ibus/hkrime'
             for sub in ('schemas', 'dicts', 'conv', 'assoc'):
                 shutil.copytree(data / sub, dest / sub)
-            (dest / 'state.toml').write_text('active_schema="hakka_general"\n')
+            (dest / 'state.toml').write_text('active_schema="hakka"\n')
             subprocess.run(['dbus-run-session', '--', sys.executable, __file__, '--child',
                             binary.resolve(), tmp], check=True)

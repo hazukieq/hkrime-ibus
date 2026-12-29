@@ -320,7 +320,10 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   if (sentence) {
     if (grammar) flags |= HK_FLAG_GRAMMAR;
     if (neural_lm) {
-      flags |= HK_FLAG_NEURAL_LM | HK_FLAG_NEURAL_LEARNING | HK_FLAG_PERSONAL_CORPUS;
+      flags |= HK_FLAG_NEURAL_LM | HK_FLAG_NEURAL_LEARNING;
+      if (GetBool(inp, "personal_corpus").value_or(false)) {
+        flags |= HK_FLAG_PERSONAL_CORPUS;
+      }
     }
   }
   hk_session_set_flags(session, mask, flags);

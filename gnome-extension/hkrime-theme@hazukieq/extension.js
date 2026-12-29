@@ -478,12 +478,16 @@ export default class HkrimeThemeExtension extends Extension {
         const enc = new TextEncoder();
         for (const box of this._marqueeWrapped) {
             const ct = box._candidateLabel?.clutter_text;
+            if (!ct) continue;
             const txt = box._candidateLabel?.text || '';
             const slashStart = txt.indexOf(' /');
-            if (ct && slashStart >= 0 && txt.endsWith('/')) {
+            if (slashStart >= 0 && txt.endsWith('/')) {
                 const byteStart = enc.encode(txt.slice(0, slashStart + 1)).length;
                 const byteEnd = enc.encode(txt).length;
-                const attrs = ct.get_attributes()?.copy() || new Pango.AttrList();
+                // Always build a fresh AttrList: St.Label.text assignment does not clear
+                // previous Pango attributes, so copying stale byte ranges from an earlier
+                // candidate splits multi-byte UTF-8 IPA characters (e.g. U+02D0 'ː') into U+FFFD.
+                const attrs = new Pango.AttrList();
                 const fam = Pango.attr_family_new('Doulos SIL, Cambria, DejaVu Sans, Noto Sans');
                 fam.start_index = byteStart;
                 fam.end_index = byteEnd;
@@ -493,6 +497,8 @@ export default class HkrimeThemeExtension extends Extension {
                 sc.end_index = byteEnd;
                 attrs.insert(sc);
                 ct.set_attributes(attrs);
+            } else if (ct.get_attributes()) {
+                ct.set_attributes(null);
             }
         }
     }

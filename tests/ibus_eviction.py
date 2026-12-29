@@ -22,7 +22,7 @@ from gi.repository import Gio, GLib
 
 
 SCHEMAS = [
-    ('hakka_general', 'ngair '),
+    ('hakka', 'ngair '),
     ('rime_ice', 'nihao '),
     ('double_pinyin_flypy', 'nihc '),
     ('wubi86', 'gg '),
@@ -179,7 +179,7 @@ def exercise(binary, root):
         round_anons = []
 
         for r in range(rounds):
-            # Rotate through the other 4 schemas and return to hakka_general.
+            # Rotate through the other 4 schemas and return to hakka.
             for sid, keys in SCHEMAS[1:]:
                 ms = select_schema(sid)
                 if r == 0:
@@ -188,14 +188,14 @@ def exercise(binary, root):
                     reactivate_ms.append(ms)
                 hot_key_ms.extend(type_keys(keys))
 
-            # Return to hakka_general (which was evicted during rotation).
-            ms = select_schema('hakka_general')
+            # Return to hakka (which was evicted during rotation).
+            ms = select_schema('hakka')
             reactivate_ms.append(ms)
             hot_key_ms.extend(type_keys('ngair '))
 
             # Quick warm switch test: stroke is the 1 retained idle schema -> warm switch!
             w1 = select_schema('stroke')
-            w2 = select_schema('hakka_general')
+            w2 = select_schema('hakka')
             warm_ms.extend([w1, w2])
 
             # Immediately after returning: at most 2 dicts (active + 1 warm idle).
@@ -220,7 +220,7 @@ def exercise(binary, root):
         assert delta_kib < 5120, f'Anonymous memory grew by {delta_kib} KiB (>= 5 MiB)'
 
         # Post-eviction reopen failure: delete evicted stroke.hkdict, select must fail cleanly
-        # while keeping hakka_general alive and triggering background rebuild.
+        # while keeping hakka alive and triggering background rebuild.
         stroke_dict = root / 'ibus/hkrime/build/stroke.hkdict'
         assert stroke_dict.exists()
         stroke_dict.unlink()
@@ -229,7 +229,7 @@ def exercise(binary, root):
             raise AssertionError('expected stroke select to fail when dict is missing')
         except GLib.Error:
             pass
-        # Active hakka_general must still work!
+        # Active hakka must still work!
         type_keys('ngair ')
         # Background redeploy triggered on failure should rebuild stroke.hkdict!
         wait_for(stroke_dict.exists, seconds=15)
@@ -249,7 +249,7 @@ def exercise(binary, root):
         invoke(obj, 'org.freedesktop.IBus.Engine', 'FocusIn')
         for sid, _ in SCHEMAS:
             invoke('/im/hkrime/Hkrime/Schemas', 'im.hkrime.Hkrime.Schemas', 'Select', '(s)', sid)
-        invoke('/im/hkrime/Hkrime/Schemas', 'im.hkrime.Hkrime.Schemas', 'Select', '(s)', 'hakka_general')
+        invoke('/im/hkrime/Hkrime/Schemas', 'im.hkrime.Hkrime.Schemas', 'Select', '(s)', 'hakka')
         time.sleep(1.2)
         kept_dicts, _ = read_maps(proc)
         print(f'Disabled switch retained dicts: {kept_dicts}')
@@ -269,7 +269,7 @@ def exercise(binary, root):
             init_maps = read_maps(proc)
             for sid, _ in SCHEMAS[1:]:
                 invoke('/im/hkrime/Hkrime/Schemas', 'im.hkrime.Hkrime.Schemas', 'Select', '(s)', sid)
-            invoke('/im/hkrime/Hkrime/Schemas', 'im.hkrime.Hkrime.Schemas', 'Select', '(s)', 'hakka_general')
+            invoke('/im/hkrime/Hkrime/Schemas', 'im.hkrime.Hkrime.Schemas', 'Select', '(s)', 'hakka')
             time.sleep(65)
             after_65s = read_maps(proc)
             anon_65, rss_65 = read_memory_kib(proc)
@@ -301,7 +301,7 @@ if __name__ == '__main__':
                     shutil.copy2(klm, dest / 'models' / klm.name)
             enabled = ', '.join(f'"{s}"' for s, _ in SCHEMAS)
             (dest / 'state.toml').write_text(
-                f'active_schema = "hakka_general"\n'
+                f'active_schema = "hakka"\n'
                 f'enabled_schemas = [{enabled}]\n'
             )
             subprocess.run(
