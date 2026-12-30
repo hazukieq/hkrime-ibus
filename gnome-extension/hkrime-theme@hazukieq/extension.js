@@ -418,6 +418,7 @@ export default class HkrimeThemeExtension extends Extension {
         area.setCandidates = (indexes, candidates, cursorPosition, cursorVisible) => {
             this._stopCandidateMarquee();
             origSetCandidates(indexes, candidates, cursorPosition, cursorVisible);
+            this._syncWrappedLabelColors();
             if (!this._isHkrimeActive()) {
                 for (const box of this._marqueeWrapped) {
                     box._hkClip.setFixedWidth(-1);
@@ -432,13 +433,19 @@ export default class HkrimeThemeExtension extends Extension {
             this._scheduleCandidateMarquee(area);
         };
         this._signals.push([popup, popup.connect('notify::visible', () => {
-            if (popup.visible && this._isHkrimeActive()) {
-                this._applyIpaFontAttrs();
-                GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                    if (popup.visible && this._isHkrimeActive())
-                        this._applyIpaFontAttrs();
-                    return GLib.SOURCE_REMOVE;
-                });
+            if (popup.visible) {
+                this._syncWrappedLabelColors();
+                if (this._isHkrimeActive()) {
+                    this._applyIpaFontAttrs();
+                    GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                        if (popup.visible) {
+                            this._syncWrappedLabelColors();
+                            if (this._isHkrimeActive())
+                                this._applyIpaFontAttrs();
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
             }
         })]);
 
@@ -468,6 +475,23 @@ export default class HkrimeThemeExtension extends Extension {
                 }
                 if (box._hkClone) {
                     box._hkClone.visible = false;
+                }
+            }
+        }
+    }
+
+    _syncWrappedLabelColors() {
+        if (!this._marqueeWrapped) return;
+        for (const box of this._marqueeWrapped) {
+            if (!box.visible) continue;
+            for (const lbl of [box._candidateLabel, box._hkClone]) {
+                if (!lbl?.clutter_text) continue;
+                try {
+                    lbl.style_changed();
+                    const tn = lbl.get_theme_node();
+                    lbl.clutter_text.set_color(tn.get_foreground_color());
+                } catch (_) {
+                    // Ignore unmapped actors before first stage realization.
                 }
             }
         }
