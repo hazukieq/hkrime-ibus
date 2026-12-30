@@ -2135,21 +2135,32 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                         typo_examples.append("ht→th")
                     if typo_examples:
                         fuzzy_rows.append(("typo_corrections", "常见按键纠错", "自动纠正 " + "、".join(typo_examples)))
-                if fuzzy_rows:
-                    fuzzy_grp = Adw.PreferencesGroup(title="模糊音与纠错")
-                    page.add(fuzzy_grp)
-                    for fname, ftitle, fhint in fuzzy_rows:
-                        legacy_f = read_bool(self._patch, f"input/{fname}", False)
-                        frow = Adw.SwitchRow(
-                            title=ftitle,
-                            subtitle=fhint,
-                            active=read_bool(self._patch, prefix + fname, legacy_f),
-                        )
-                        frow.connect(
-                            "notify::active",
-                            lambda sw, _, k=prefix + fname: self._set_key(k, sw.get_active()),
-                        )
-                        fuzzy_grp.add(frow)
+                fuzzy_grp = Adw.PreferencesGroup(
+                    title="模糊音与纠错",
+                    description="自定义规则跨平台通用：~声母、@韵尾，=双向互通、>单向纠错，多条用逗号分隔（如 ~zh=z, ~n=l, @gn>ng）",
+                )
+                page.add(fuzzy_grp)
+                for fname, ftitle, fhint in fuzzy_rows:
+                    legacy_f = read_bool(self._patch, f"input/{fname}", False)
+                    frow = Adw.SwitchRow(
+                        title=ftitle,
+                        subtitle=fhint,
+                        active=read_bool(self._patch, prefix + fname, legacy_f),
+                    )
+                    frow.connect(
+                        "notify::active",
+                        lambda sw, _, k=prefix + fname: self._set_key(k, sw.get_active()),
+                    )
+                    fuzzy_grp.add(frow)
+                legacy_custom = read_str(self._patch, "input/custom_fuzzy_rules", "")
+                crow = Adw.EntryRow(title="自定义模糊音规则")
+                crow.set_text(read_str(self._patch, prefix + "custom_fuzzy_rules", legacy_custom))
+                crow.set_tooltip_text("多条规则用逗号或空格分隔，如 ~zh=z, ~n=l, @n=ng, @gn>ng")
+                crow.connect(
+                    "changed",
+                    lambda er, k=prefix + "custom_fuzzy_rules": self._set_key(k, er.get_text().strip()),
+                )
+                fuzzy_grp.add(crow)
         schema = doc["schema"]
         lexicon = doc.get("lexicon") or {}
         info = Adw.PreferencesGroup(title="方案信息")

@@ -342,6 +342,7 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
   if (sentence) {
     std::string fuzzy;
     auto add_rule = [&](const char* r) {
+      if (!r || !*r) return;
       if (!fuzzy.empty()) fuzzy.push_back(';');
       fuzzy.append(r);
     };
@@ -362,6 +363,12 @@ void hkrime_apply_preferences(HkSession* session, const char* id) {
       add_rule("@ni>in");
       add_rule("@mi>im");
       add_rule("~ht>th");
+    }
+    const std::string custom =
+        GetString(per_schema, "custom_fuzzy_rules")
+            .value_or(GetString(inp, "custom_fuzzy_rules").value_or(""));
+    if (!custom.empty()) {
+      add_rule(custom.c_str());
     }
     hk_session_set_fuzzy_rules(session, fuzzy.c_str());
   }
