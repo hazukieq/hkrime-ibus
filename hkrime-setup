@@ -2055,14 +2055,18 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                 ))
                 group.add(gloss_row)
         elif kind in ("音码", "双拼") and not unsupported:
-            group = Adw.PreferencesGroup(title="整句预测")
-            page.add(group)
             prefix = f"schemas/overrides/{key}/"
-            legacy = read_bool(self._patch, "input/grammar", True)
-            grammar = Adw.SwitchRow(title="整句语法模型", subtitle="使用跨词语法优化整句候选",
-                                    active=read_bool(self._patch, prefix + "grammar", legacy))
-            grammar.connect("notify::active", lambda sw, _: self._set_key(prefix + "grammar", sw.get_active()))
-            group.add(grammar)
+            lexicon_sec = doc.get("lexicon") if isinstance(doc.get("lexicon"), dict) else {}
+            has_translit = isinstance(doc.get("transliteration"), dict)
+            has_grammar_model = bool(lexicon_sec.get("grammar_models")) or bool(lexicon_sec.get("neural_model"))
+            if has_grammar_model:
+                group = Adw.PreferencesGroup(title="整句预测")
+                page.add(group)
+                legacy = read_bool(self._patch, "input/grammar", True)
+                grammar = Adw.SwitchRow(title="整句语法模型", subtitle="使用跨词语法优化整句候选",
+                                        active=read_bool(self._patch, prefix + "grammar", legacy))
+                grammar.connect("notify::active", lambda sw, _: self._set_key(prefix + "grammar", sw.get_active()))
+                group.add(grammar)
             phono = doc.get("phonology")
             if isinstance(phono, dict) and phono.get("tones"):
                 tone_grp = Adw.PreferencesGroup(
@@ -2090,25 +2094,62 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
                     lambda value, p=prefix: self._set_key(p + "tone_trigger", value),
                 ))
                 tone_grp.add(trig_row)
-            fuzzy_grp = Adw.PreferencesGroup(title="模糊音与纠错")
-            page.add(fuzzy_grp)
-            for fname, ftitle, fhint in (
-                ("fuzzy_mn", "-m / -n 韵尾模糊", "合口鼻音韵尾与舌尖鼻音韵尾互通"),
-                ("fuzzy_pt", "-p / -t 入声韵尾模糊", "双唇入声韵尾与舌尖入声韵尾互通"),
-                ("fuzzy_nng", "-n / -ng 前后鼻音模糊", "前后鼻音韵尾互通"),
-                ("typo_corrections", "常见按键纠错", "自动纠正 gn→ng、na→an、ma→am、ni→in、mi→im、ht→th"),
-            ):
-                legacy_f = read_bool(self._patch, f"input/{fname}", False)
-                frow = Adw.SwitchRow(
-                    title=ftitle,
-                    subtitle=fhint,
-                    active=read_bool(self._patch, prefix + fname, legacy_f),
-                )
-                frow.connect(
-                    "notify::active",
-                    lambda sw, _, k=prefix + fname: self._set_key(k, sw.get_active()),
-                )
-                fuzzy_grp.add(frow)
+            # 模糊音与纠错严格由方案实际音系（codas / multigraph_initials）数据驱动；
+            # 双拼继承 base_phonology 的音系，转写方案（如日语）不显示汉语模糊音开关。
+            eff_phono = phono if isinstance(phono, dict) else None
+            if eff_phono is None and isinstance(doc.get("double_pinyin"), dict):
+                base_id = doc["double_pinyin"].get("base_phonology")
+                if isinstance(base_id, str) and base_id:
+                    base_doc = self._load_schema_doc(base_id) if hasattr(self, "_load_schema_doc") else None
+                    if not isinstance(base_doc, dict):
+                        for d in (self.user_dir / "schemas", self.shared_dir / "schemas"):
+                            bp = d / f"{base_id}.toml"
+                            if bp.is_file():
+                                try:
+                                    with bp.open("rb") as bf:
+                                        base_doc = tomllib.load(bf)
+                                except Exception:
+                                    base_doc = None
+                                break
+                    if isinstance(base_doc, dict) and isinstance(base_doc.get("phonology"), dict):
+                        eff_phono = base_doc["phonology"]
+            if not has_translit and isinstance(eff_phono, dict):
+                codas = set(eff_phono.get("codas") or [])
+                multigraphs = set(eff_phono.get("multigraph_initials") or [])
+                fuzzy_rows = []
+                if "m" in codas and "n" in codas:
+                    fuzzy_rows.append(("fuzzy_mn", "-m / -n 韵尾模糊", "合口鼻音韵尾与舌尖鼻音韵尾互通"))
+                if "p" in codas and "t" in codas:
+                    fuzzy_rows.append(("fuzzy_pt", "-p / -t 入声韵尾模糊", "双唇入声韵尾与舌尖入声韵尾互通"))
+                if "n" in codas and "ng" in codas:
+                    fuzzy_rows.append(("fuzzy_nng", "-n / -ng 前后鼻音模糊", "前后鼻音韵尾互通"))
+                if kind == "音码":
+                    typo_examples = []
+                    if "ng" in codas:
+                        typo_examples.append("gn→ng")
+                    if "n" in codas:
+                        typo_examples.extend(["na→an", "ni→in"])
+                    if "m" in codas:
+                        typo_examples.extend(["ma→am", "mi→im"])
+                    if "th" in multigraphs:
+                        typo_examples.append("ht→th")
+                    if typo_examples:
+                        fuzzy_rows.append(("typo_corrections", "常见按键纠错", "自动纠正 " + "、".join(typo_examples)))
+                if fuzzy_rows:
+                    fuzzy_grp = Adw.PreferencesGroup(title="模糊音与纠错")
+                    page.add(fuzzy_grp)
+                    for fname, ftitle, fhint in fuzzy_rows:
+                        legacy_f = read_bool(self._patch, f"input/{fname}", False)
+                        frow = Adw.SwitchRow(
+                            title=ftitle,
+                            subtitle=fhint,
+                            active=read_bool(self._patch, prefix + fname, legacy_f),
+                        )
+                        frow.connect(
+                            "notify::active",
+                            lambda sw, _, k=prefix + fname: self._set_key(k, sw.get_active()),
+                        )
+                        fuzzy_grp.add(frow)
         schema = doc["schema"]
         lexicon = doc.get("lexicon") or {}
         info = Adw.PreferencesGroup(title="方案信息")
