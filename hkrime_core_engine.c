@@ -1425,8 +1425,10 @@ static gboolean ibus_hkrime_engine_process_key_event(IBusEngine* engine,
         (keyval == IBUS_KEY_Page_Down || keyval == IBUS_KEY_equal ||
          keyval == IBUS_KEY_bracketright ||
          (is_vertical ? (keyval == IBUS_KEY_Right) : (keyval == IBUS_KEY_Down)));
+    gboolean minus_for_paging =
+        (keyval == IBUS_KEY_minus && !hk_session_uses_key(self->session, '-'));
     gboolean want_prev_page =
-        (keyval == IBUS_KEY_Page_Up || keyval == IBUS_KEY_minus ||
+        (keyval == IBUS_KEY_Page_Up || minus_for_paging ||
          keyval == IBUS_KEY_bracketleft ||
          (is_vertical ? (keyval == IBUS_KEY_Left) : (keyval == IBUS_KEY_Up)));
     gboolean want_next_cand =
