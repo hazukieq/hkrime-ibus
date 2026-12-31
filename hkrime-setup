@@ -2058,7 +2058,11 @@ class HkrimePreferencesWindow(Adw.ApplicationWindow):
             prefix = f"schemas/overrides/{key}/"
             lexicon_sec = doc.get("lexicon") if isinstance(doc.get("lexicon"), dict) else {}
             has_translit = isinstance(doc.get("transliteration"), dict)
-            has_grammar_model = bool(lexicon_sec.get("grammar_models")) or bool(lexicon_sec.get("neural_model"))
+            has_grammar_model = (
+                bool(lexicon_sec.get("grammar_models"))
+                or bool(lexicon_sec.get("neural_model"))
+                or bool(lexicon_sec.get("pos_connection"))
+            )
             if has_grammar_model:
                 group = Adw.PreferencesGroup(title="整句预测")
                 page.add(group)
